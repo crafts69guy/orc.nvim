@@ -1,22 +1,35 @@
 local M = {}
 
----Find Rex on PATH or in its macOS app bundle; a missing binary stays diagnosable.
+local function is_gui(binary)
+	local path = vim.uv.fs_realpath(binary) or binary
+	local bundle = path:lower():match("/([^/]+)%.app/contents/macos/rex$")
+	return bundle ~= nil and bundle ~= "rex server"
+end
+
+---Prefer the current Rex server's CLI, then PATH and the bundled server CLI.
 ---@param rt orc.Runtime
----@return string executable
+---@return string? executable Nil when PATH points to the GUI and no CLI was found.
 function M.resolve(rt)
+	local dir = rt.env.REX_BIN_DIR
+	if dir and dir ~= "" then
+		local installed = rt.path(dir, "rex")
+		if rt.exists(installed) and not is_gui(installed) then
+			return installed
+		end
+	end
 	local binary = vim.fn.exepath("rex")
-	if binary ~= "" then
+	if binary ~= "" and not is_gui(binary) then
 		return binary
 	end
 	for _, app in ipairs({ "Rex", "Rex Beta" }) do
 		local bundled = "/Applications/"
 			.. app
 			.. ".app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
-		if rt.exists(bundled) then
+		if rt.exists(bundled) and not is_gui(bundled) then
 			return bundled
 		end
 	end
-	return "rex"
+	return binary == "" and "rex" or nil
 end
 
 ---Session of the current Rex terminal: REX_SESSION when set, else the session
@@ -59,12 +72,12 @@ end
 ---@field create_session fun(opts:{cwd:string,label:string},callback:fun(value?:table,error?:string)):orc.ProcessHandle Create one session asynchronously; a failed reply may have created it.
 ---@field focus fun(target:orc.RexTarget,callback:fun(value?:table,error?:string)):orc.ProcessHandle Validate identity, focus a block, then select its session on the originating app.
 
----Build a Rex CLI adapter. The bundled macOS executable is a fallback when PATH
----does not inherit Rex's terminal environment.
+---Build a Rex CLI adapter using the current terminal's server executable when available.
 ---@param rt orc.Runtime
 ---@return orc.RexClient client Methods return decoded JSON or raise a bounded diagnostic.
 function M.new(rt)
-	local binary = M.resolve(rt)
+	local binary =
+		assert(M.resolve(rt), "rex: PATH points to the macOS GUI; use the Rex CLI from REX_BIN_DIR")
 	local client = { binary = binary }
 	function client.argv(args)
 		local command = { binary }

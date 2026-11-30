@@ -82,6 +82,17 @@ If a report wait times out before acknowledgment, its hint explains how to trust
 
 ## Setup
 
+Orc looks for the CLI in `$REX_BIN_DIR` first, then on `PATH`, then in the
+macOS app's bundled Rex Server. In a Rex terminal, use
+`"$REX_BIN_DIR/rex" whoami --json` to verify the connection. A path such as
+`Rex.app/Contents/MacOS/rex` can launch the GUI on a case-insensitive volume,
+including when a `PATH` entry is a symlink.
+
+Run `ORC_PANES=1 orc doctor` to check CLI discovery and the server connection
+separately. If the socket reports `operation not permitted`, run the specific
+CLI command in a terminal with Rex socket access or use the harness's
+per-command approval flow.
+
 Use `:Orc` for tasks, `:Orc projects` for the Snacks GHQ picker, and `:Orc workers`
 to search non-closed workers and focus their recorded Rex panes. All keep the
 existing editor running when their views close. Both pickers require

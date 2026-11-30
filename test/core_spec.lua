@@ -2478,6 +2478,76 @@ Test.test(
 	end
 )
 
+Test.test("core Rex uses REX_BIN_DIR ahead of PATH and the embedded CLI", function()
+	local rt = fake()
+	local bundled = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+	rt.env.REX_BIN_DIR = "/installed/Rex Server.app/Contents/MacOS"
+	local installed = rt.env.REX_BIN_DIR .. "/rex"
+	rt.files[installed], rt.files[bundled] = "exists", "exists"
+	Test.replace(vim.fn, "exepath", function()
+		return "/other/bin/rex"
+	end)
+	Test.eq(require("orc.rex").resolve(rt), installed)
+	rt.files[installed] = nil
+	Test.eq(require("orc.rex").resolve(rt), "/other/bin/rex")
+end)
+
+Test.test("core Rex skips a PATH symlink to the macOS GUI", function()
+	local rt, fs = fake(), runtime.new()
+	local gui = fs.path(Test.temp(), "Rex Beta.app", "Contents", "MacOS", "Rex")
+	local shim = fs.path(Test.temp(), "rex")
+	fs.write(gui, "")
+	assert(vim.uv.fs_symlink(gui, shim))
+	local candidate = shim
+	Test.replace(vim.fn, "exepath", function()
+		return candidate
+	end)
+	local rex = require("orc.rex")
+	local bundled = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+	rt.files[bundled] = "exists"
+	Test.eq(rex.resolve(rt), bundled)
+	rt.files[bundled] = nil
+	Test.raises("Rex CLI", function()
+		rex.new(rt)
+	end)
+	candidate = fs.path(vim.fs.dirname(gui), "rex")
+	Test.eq(rex.resolve(rt), nil)
+	Test.eq(#rt.commands, 0)
+end)
+
+Test.test("core doctor reports Rex socket denial after finding the CLI", function()
+	local rt = fake()
+	rt.env.ORC_PANES = "1"
+	Test.replace(vim.fn, "exepath", function()
+		return "/bin/rex"
+	end)
+	local denied = "dial unix /run/rex/server.sock: connect: operation not permitted"
+	route(rt, {
+		["/bin/rex version"] = result(0, "rex fixture\n"),
+		["/bin/rex whoami --json"] = result(4, "", denied .. "\n"),
+	})
+	local checks = {}
+	for _, check in ipairs(require("orc.doctor").collect(rt).checks) do
+		checks[check.name] = check
+	end
+	Test.eq(checks.rex.status, "pass")
+	Test.eq(checks["rex-session"].status, "fail")
+	Test.eq(checks["rex-session"].detail, "server socket access denied")
+end)
+
+Test.test("core hooks guide Rex agents to the real CLI without probing Rex", function()
+	local rt = fake()
+	local hint = '"$REX_BIN_DIR/rex"'
+	assert(not hooks.context(rt):find(hint, 1, true))
+	rt.env.REX_BLOCK = "block:1"
+	local context = hooks.context(rt)
+	assert(context:find(hint, 1, true))
+	assert(context:find("operation not permitted", 1, true))
+	for _, command in ipairs(rt.commands) do
+		assert(command.argv[1] == "git")
+	end
+end)
+
 Test.test(
 	"core pair launch resolves REX_SESSION from REX_BLOCK while hooks never call Rex",
 	function()

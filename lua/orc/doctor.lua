@@ -122,24 +122,28 @@ function M.collect(rt)
 	end
 	local pane_mode = rt.env.ORC_PAIR == "1" or rt.env.ORC_PANES == "1"
 	local executable = require("orc.rex").resolve(rt)
-	local rex = rt.exec({ executable, "version" })
-	if rex.code == 0 then
+	local rex = executable and rt.exec({ executable, "version" })
+	if rex and rex.code == 0 then
 		add("rex", "pass", vim.trim(rex.stdout))
 		if pane_mode then
 			local connected = rt.exec({ executable, "whoami", "--json" })
+			local denied = connected.stderr:match("dial unix [^\n]+: connect: operation not permitted")
+				or connected.stderr:match("dial unix [^\n]+: connect: permission denied")
 			add(
 				"rex-session",
 				connected.code == 0 and "pass" or "fail",
-				connected.code == 0 and "connected" or "server unavailable",
-				"start Rex and open a terminal"
+				connected.code == 0 and "connected"
+					or denied and "server socket access denied"
+					or "server unavailable",
+				"check that Rex is running and this shell can access its server socket"
 			)
 		end
 	else
 		add(
 			"rex",
 			pane_mode and "fail" or "warn",
-			"required for pane/pair mode",
-			"install Rex and expose its CLI on PATH"
+			executable and "required for pane/pair mode" or "PATH points to the Rex macOS GUI",
+			"open a Rex terminal or expose the Rex CLI on PATH"
 		)
 	end
 	add(
