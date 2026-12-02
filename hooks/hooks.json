@@ -1,6 +1,6 @@
 {
   "hooks": {
-    "SessionStart": [{ "matcher": "startup|resume|clear|compact", "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/orc\" hook session-start", "timeout": 5 }] }],
+    "SessionStart": [{ "matcher": "startup|resume|clear|compact", "hooks": [{ "type": "command", "command": "exec \"$CLAUDE_PLUGIN_ROOT/bin/orc\" hook session-start", "timeout": 5 }] }],
     "PreToolUse": [{ "matcher": "Bash|exec_command", "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/orc\" hook guard", "timeout": 5 }] }],
     "SubagentStop": [{ "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/orc\" hook subagent-stop", "timeout": 5 }] }],
     "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/orc\" hook worker-event", "timeout": 70 }, { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/orc\" hook context", "timeout": 5 }] }],

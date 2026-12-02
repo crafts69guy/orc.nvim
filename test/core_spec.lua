@@ -153,7 +153,7 @@ Test.test("core CLI help, version, errors and lazy routing", function()
 	)
 	assert(
 		cli.usage:find(
-			"pane close <task> --path <dir> [--force] [--no-review | --review <file>]",
+			"pane close <task> --path <dir> [--force] [--no-review | --review <file> | --validated]",
 			1,
 			true
 		)
@@ -167,6 +167,13 @@ Test.test("core CLI help, version, errors and lazy routing", function()
 	)
 	assert(cli.run(rt, { "completion", "fish" }).out:find("-l transport -x -a 'tui exec'", 1, true))
 	assert(cli.run(rt, { "completion", "fish" }).out:find("complete -c orc -l no-review\n", 1, true))
+	assert(cli.usage:find("pane validate <task> --path <dir> --check <cmd>", 1, true))
+	assert(cli.usage:find("[--timing] -- <cmd...>", 1, true))
+	local completion = cli.run(rt, { "completion", "fish" }).out
+	assert(completion:find("from validate' -l check -r", 1, true))
+	assert(completion:find("from start' -l risk -x -a 'non-risky risky'", 1, true))
+	assert(completion:find("from close' -l validated", 1, true))
+	assert(completion:find("from gate' -l timing", 1, true))
 	assert(not cli.run(rt, { "completion", "fish" }).out:find("worker-run", 1, true))
 	Test.eq(cli.run(rt, { "worker-run" }).code, 1)
 	with_module("orc.workers", {

@@ -105,10 +105,12 @@ At task boundaries, log progress in `.scratch/<feature>/log.md`, then `/clear`
 and resume from the plan and log; use `/compact <focus>` mid-task.
 
 Fresh orchestrator context from the Codex launcher or the SessionStart hook
-includes the startup routing rule and its provenance. Make small, low-risk edits
-directly when targeted checks can verify them. Before delegating, read the
-absolute workflow guide path printed in the session context. The guide comes
-from the same Orc runtime and loads on demand.
+includes the startup routing rule and its provenance. On a fresh Codex launch,
+the hook skips equivalent guidance already supplied by the launcher. Make small,
+low-risk edits directly and finish after inspecting the diff and running the
+targeted checks. Reassess the route when the change crosses a risky boundary.
+Before delegating, read the absolute workflow guide path in the session context.
+The guide comes from the same Orc runtime and loads on demand.
 
 [Plan](skills/plan/SKILL.md) fills gaps in the brief's done-evidence and runs
 small in-scope experiments when they can settle a technical tradeoff. To revise
@@ -127,16 +129,17 @@ and leaves product and preference decisions to you.
 | `orc claude --panes`, `orc codex --panes` | Force pane delegation (automatic inside Rex) |
 | `orc claude --no-panes`, `orc codex --no-panes` | Disable automatic pane mode |
 | `orc wt new\|merge\|apply\|remove\|list\|session` | Manage isolated worktrees and serial merges; `apply` stages a task in the current checkout without committing on base; re-running it after a fix round stages only the delta; `new` reuses live task worktrees; a merge whose cleanup fails still reports `merged` with a `warning` |
-| `orc pane start\|wait\|prompt\|close [--force] [--no-review \| --review <file>]` | Manage a worker and its report. Close a live TUI implementer with a done self-review or an accepted independent review at the pinned `--review` path. Close accepts a matching fingerprint or a comment-only deletion in `.ts`, `.mts`, `.cts`, or `.lua` files when HEAD and staged changes match the review. For comment deletions, close also requires the same code before and after in every touched file, comparing stripped Lua bytecode or TypeScript code tokens. Use `--no-review` for an abandoned, stalled or failed task, an unavailable review skill, or a non-risky fix round the orchestrator verified. Record the reason in the task log. `--force` marks an unreachable record closed without calling Rex. |
+| `orc pane close <task> --path <dir> [--force] [--no-review \| --review <file> \| --validated]` | Close a live TUI implementer after review or with current targeted validation. Reviewed closure checks the Git fingerprint and supports verified comment-only deletions in TypeScript and Lua. `--no-review` and `--force` support cleanup and existing workflow exceptions. Closure alone does not mark a task accepted. |
 | `orc pane prune --path <dir>` | Close successful exits or idle/done workers with a matching done report and evidence, skipping unreviewed live TUI implementers; print closed/skipped JSON with reasons |
 | `orc pane start ... [--allow-subdir] [--precheck '<cmd>']` | Require a checkout toplevel by default; check prerequisites before pane creation |
 | `orc pane start ... [--mcp <name,...>]` | Workers start no MCP servers, configured or Codex-plugin, unless allowlisted; a Codex worker refuses to launch if Codex rejects the overrides or would still start one; the orchestrator keeps its own |
 | `orc pane prompt ... --queue` | Queue follow-ups on acknowledged working TUI workers; await hook acknowledgment |
 | `orc pane review <task> --path <dir> [--skill ponytail-review\|ponytail-audit] [--target <range\|paths>]` | Send an idle TUI worker a read-only review of its uncommitted diff (else `<base>...HEAD`). `pane wait` reports whether the checkout changed. Recheck fix-round paths with `--target` unless a new risky area requires independent review. |
 | `orc pane review-begin <task> --path <dir> --review <new-file> [--prompt <file>]` | Pin the current run and write its review package to `<new-file>.diff`. The JSON result gives the absolute `package` path. The checkout must have changes or task commits. Pass `--prompt` to check the reviewer prompt for wording that pre-judges findings. Save the verdict at `--review` and pass that path to `pane close --review` after accepting it. |
-| `orc pane wait ... --until report` | Wait for a matching report, user-action block, exit/error, 60 seconds without prompt acknowledgment, five idle minutes without a report, or timeout. Returns `stalled` with a recovery hint when a working TUI transcript is unchanged for 30+ minutes. A done report adds `next` with `pane review` for a TUI implementer's work run or the close command in other cases. Follows new runs and lists replaced ones in `previousRuns`. Failures return `state: "wait-failed"` with a `hint`. |
+| `orc pane validate <task> --path <dir> --check '<cmd>'` | Run a trusted targeted check in the checkout of an idle Single TUI implementer started with `--risk non-risky`. A successful check authorizes `close --validated` for the same run and Git fingerprint. |
+| `orc pane wait ... --until report` | Wait for a matching report, user-action block, exit/error, missing ACK or report, stall, or timeout. A done report adds `next` and may advertise `validationEligible`. Follows new runs and lists replaced ones in `previousRuns`. Failures return `state: "wait-failed"` with a `hint`. |
 | `orc pane pause <task> --path <dir>` | Interrupt a working TUI worker with Esc (or record a manual Esc); resume with `orc pane prompt` |
-| `orc gate [--label <name>] [--log <file>] -- <cmd...>` | Serialize heavy commands across the machine; stream output and optionally save a log |
+| `orc gate [--label <name>] [--log <file>] [--timing] -- <cmd...>` | Serialize heavy commands across the machine, stream output, and optionally record logs or emit queue and command timing |
 | `orc status --json` | Feature/task/worker snapshot with warnings for shared stash entries, unclaimed task worktrees, and features ready to archive. Also usable outside Rex. |
 | `orc diagnose <feature> [--json]` | Read worker costs by role and model and find stumbles with path and line evidence. |
 | `orc doctor --json` | Prerequisite and integration checks |
@@ -156,7 +159,7 @@ Choose `--level default|high|max` (or `ORC_LEVEL`; the flag wins):
 
 | Level | Routing after deterministic checks |
 | --- | --- |
-| `default` (Single) | One model review per delegated diff. Use pane self-review for non-risky diffs and independent review for security, concurrency, migrations, public APIs or fund safety. |
+| `default` (Single) | For explicitly non-risky TUI work, accept sufficient targeted evidence after diff inspection and the comment pass. Use pane self-review when that evidence is insufficient. Use independent review for security, concurrency, migrations, public APIs or fund safety. |
 | `high` (Cascade) | Escalate kind or Claude model after a failed review round; record why |
 | `max` (Critique) | Two independent reviews in parallel where available for every substantial diff, with one combined follow-up to the same implementer. |
 
@@ -310,6 +313,11 @@ The private JSON lock records pid, label, cwd and start time; waiting prints the
 holder and age once, then sleeps. Dead owners and owners predating the last boot
 by more than five seconds are recovered with a diagnostic. If uptime is unavailable,
 live owners are retained.
+
+Pass `--timing` to get an `orc gate: timing {…}` line on stderr after cleanup.
+`queueMs` and `commandMs` are whole milliseconds from a monotonic clock. `commandMs`
+is omitted if no child completion was observed. `exitCode` is included when the
+gate has one. This summary is separate from child output and the `--log` file.
 
 **Safety defaults:** permission bypass is explicit (`--yolo`), never the default.
 Workers must not commit or push. A terminal's `done` indicator is not validation —

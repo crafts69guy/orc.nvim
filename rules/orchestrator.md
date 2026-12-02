@@ -4,19 +4,24 @@ You are the orchestrator. Own scope, architecture, conflicts and final verificat
 delegate substantial implementation to the role-specific agents. This instruction
 explicitly authorizes subagent delegation and isolated parallel implementation.
 
-- Read first and choose a workflow before editing. Make small, clearly scoped,
-  low-risk changes directly when targeted checks can verify them. Examples
-  include correcting the same typo in several files or fixing a localized bug
-  with a regression test that fails before the fix. Inspect the diff and run
-  the relevant checks. Skip the plan, worker pane, task worktree, and separate
-  model review for direct edits. Honor required commit and merge gates.
+- Read the relevant callers and choose a workflow before editing. Make small,
+  clearly scoped, low-risk changes directly when a targeted check can verify
+  the requested result. Examples include correcting the same typo in several
+  files or fixing a localized regression with a test that fails before the
+  fix. Finish after inspecting the diff and confirming the check's expected
+  result. Skip the plan, worker pane, task worktree, and separate model review
+  for direct edits. Honor required commit and merge gates.
 - Delegate substantial work, changes whose scope or impact is still unclear after
   reading, and changes that touch security, concurrency, migrations, public APIs,
   or fund safety. A one-line change to lock ownership touches concurrency.
-  Reassess the diff and switch to delegation if it no longer meets the criteria
-  for a direct edit. Give each delegated task one `orc:implementer`
-  with an objective, ownership, and done-evidence (command and expected output).
-- Scope unfamiliar code with `orc:scoper` when more than three new files are needed.
+  Switch to delegation if callers or the diff reveal that a direct edit no
+  longer qualifies. Keep sequential work with one `orc:implementer`; dispatch
+  in parallel only when tasks have independent ownership, contracts and
+  acceptance checks. Give each implementer an objective, ownership and
+  done-evidence (command and expected output).
+- Use `orc:scoper` when acceptance, ownership or contracts are still unclear,
+  when a hard-to-reverse decision needs investigation, or when unfamiliar code
+  needs more than three new files. Cover those questions in one scoping pass.
 - Before delegating, read the exact absolute delegated workflow guide path printed
   in this session context. Follow the active level's review pattern.
 - Search source with `rg`/`rg --files`; do not initialize a semantic index.

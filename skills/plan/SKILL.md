@@ -53,16 +53,18 @@ planning and record what it showed and what you chose in `Decisions`. Take
 unresolved product, preference or scope decisions to the user.
 Prefer evidence that fails without the change, such as a named test that fails
 on the base branch: `exit 0` alone also passes when the test never ran.
-Ownership must be disjoint for tasks with no dependency path. Shared state counts
-as ownership too: tasks that touch the same generated file, record or lock go on
-one dependency path. A substantial task is its own module or feature needing
-multiple edit/test cycles. Batch small tasks.
-Show the task ordering; dispatch substantial independent tasks in worktree waves.
+Parallel tasks need disjoint ownership, agreed interfaces and individual
+acceptance checks. Shared state counts as ownership too. Tasks that touch the
+same generated file, record or lock go on one dependency path. Keep sequential
+work with one implementer. A substantial task is its own module or feature
+needing multiple edit/test cycles. Batch small tasks. Show task ordering and
+name a combined check that exercises changed contracts between parallel tasks.
 
-## Builder check
+## Scoping
 
-Before dispatch, give each substantial brief to a read-only `orc:scoper` (use
-`--role scoper` in pane mode). Ask which questions it would still need answered
-to implement the task and have it cite the relevant brief lines. Resolve the
-questions in the brief and take product or preference decisions to the user.
-Skip this check for batched small tasks.
+Use a read-only `orc:scoper` (use `--role scoper` in pane mode) when ownership,
+contracts or acceptance still need investigation, for a hard-to-reverse
+decision, or when unfamiliar code needs more than three new files. Ask it to
+identify what the brief still needs with source citations in the same pass.
+Resolve those questions in the brief and take unresolved product or preference
+decisions to the user.

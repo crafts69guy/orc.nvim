@@ -6,15 +6,17 @@ description: "orc workflow: execute independent substantial plan tasks in isolat
 # Dispatch
 
 Read `.scratch/<feature>/plan.md`. Select ready substantial tasks with disjoint
-ownership. Never run two writers in one checkout. Use the harness's native
-subagents normally; use [Rex workers](references/rex.md) in pane mode.
+ownership, agreed contracts and independent acceptance checks. Never run two
+writers in one checkout. Use the harness's native subagents normally; use
+[Rex workers](references/rex.md) in pane mode.
 
 1. Create worktrees with `orc wt new <base> <task>...`; retain returned paths.
    Re-running it is safe: live task worktrees are reused (`action: reused`).
-2. Write one brief per task, including plan section, decisions, ownership, docs
-   acceptance criteria, the edge cases its tests must cover, the absolute path of
-   [test-discipline](../test-discipline/SKILL.md) and done-evidence (command and
-   expected output). Tell workers others are active.
+2. Write one brief per task for implementer and reviewer. Start with the relevant
+   user requirements and updates verbatim. Label source excerpts and attachments
+   as reference. Include decisions, ownership, acceptance and docs criteria,
+   test edge cases, the absolute path of [test-discipline](../test-discipline/SKILL.md)
+   and done-evidence (command and expected output). Tell workers others are active.
 3. When tasks have near-identical briefs (same instructions, different files) or the
    workflow is untried, pilot one task and accept its report before starting the rest: a flawed
    brief then costs one worker. Start the rest concurrently in their assigned
@@ -26,17 +28,12 @@ subagents normally; use [Rex workers](references/rex.md) in pane mode.
    follow-up, never a merge. Allow at most two fix rounds per worker.
    Inspect each diff and rerun checks, then read and follow
    [no-comments](../no-comments/SKILL.md) before any model review.
-   For the initial diff, when the active level requires an independent review, skip
-   pane self-review and use the saved report from step 5. Otherwise, pane workers must
-   self-review: `orc pane review <task> --path <worktree>`, waited like any run.
-   After a fix round, run no-comments on the paths changed in that round. For a
-   risky task, self-review only those paths, taken from the follow-up report and
-   `git status`: `orc pane review <task> --path <worktree> --target <paths changed in the round>`.
-   For a non-risky task, inspect the round's diff, rerun its targeted tests and
-   close with `--no-review`, recording those commands in the task log.
-   Use the same worker; never start a fresh native `orc:reviewer` unless the round
-   touches a new risky area. The close gate compares the whole checkout and
-   accepts only TypeScript or Lua comment deletions after the last review.
+   For the initial diff, apply the active level's review pattern from the
+   delegated workflow guide. Single non-risky TUI work may use
+   `pane validate` and `pane close --validated` when eligible and the targeted
+   check proves acceptance. Otherwise complete the applicable model review.
+   For fix rounds, follow the same guide. Use the follow-up report and
+   `git status` to identify changed paths for no-comments and rechecks.
 5. Apply the active level's review pattern and reviewer fallback from the
    delegated workflow guide. Before launching a saved independent review for a
    pane task, choose a new report path under `.scratch/<feature>/`. Write the
@@ -64,16 +61,20 @@ subagents normally; use [Rex workers](references/rex.md) in pane mode.
    only the delta lands while those files still hold the last apply; files edited
    since then are reported as a conflict. Remove the task with
    `orc wt remove <base> <task>` after the user accepts it.
-7. Run combined validation after each wave. After integration, use the existing
-   `orc gate` to validate the exact tree that will be committed. Reuse a gate run
-   when it already covered that tree and the required checks.
+7. Run combined validation after each wave, including any check crossing a
+   changed contract between tasks. Use `orc gate` to validate the exact tree
+   that will be committed. Reuse a gate run when it already covered that tree
+   and the required checks.
 
 Retry by cause. For context limits or a sprawling diff, split into a smaller brief.
-For unconfirmed delivery or a dropped connection, inspect before retrying the same
-brief. For usage/rate limits, restart the same brief and worktree with the other
-`--kind`, preserving work. For tool errors or `state: "stalled"` from `orc pane wait`,
-close with `--no-review` (record why in the task log) and restart the same brief
-and worktree with the other kind. After two retries of one unit, stop retrying it,
+For unconfirmed delivery or a dropped connection, reconcile the current run and
+pane before retrying. Confirm the original writer is idle or absent before
+switching transports. If Rex access fails before launch and no pane was created,
+use native subagents. For usage/rate limits, restart the same brief and worktree
+with the other `--kind`, preserving work. For tool errors or
+`state: "stalled"` from `orc pane wait`, close with `--no-review` (record why in
+the task log) and restart the same brief and worktree with the other kind.
+After two retries of one unit, stop retrying it,
 keep its worktree, and replan with the user. Fix rounds are not retries.
 
 For an abandoned task, close its pane with `--no-review` and use `orc wt remove <base> <task>`;

@@ -96,6 +96,16 @@ The report and package paths must be outside the task checkout or Git-ignored.
 `pane close --review` checks the pin against the current checkout and the chosen
 report after the orchestrator reads the verdict.
 
+Single TUI implementers may start with `--risk non-risky`. After inspecting the
+diff and its acceptance criteria, the orchestrator can supply a trusted targeted
+shell command to `pane validate --check`. It requires a current acknowledged
+done report and an idle owned worker. Success records the run, hook revision
+and Git fingerprint. `pane close --validated` checks those against live state
+before it closes. A failed recheck clears previous evidence. A new run, worktree
+or index change, or worker activity makes old proof unusable. Ignored files are
+outside the Git fingerprint. `validationEligible` in a wait response advertises
+the route, and a validated close includes `validation: "validated"`.
+
 `pane start` guards the checkout's own git toplevel (`--allow-subdir` is explicit),
 including `--here` starts in another repository. `--precheck` runs via `sh -c`
 before pane or record creation; failure includes its exit code and last 40 output lines.
@@ -109,6 +119,14 @@ Both wait modes return `unacknowledged` with a recovery hint after 60 seconds
 without prompt acknowledgment. For queued prompts, the window starts when Rex
 reports the running turn as `idle` or `done`.
 Native `working` clears an observed hook block after an auto-resolved permission.
+
+The Codex launcher includes guidance even when the SessionStart hook is missing
+or untrusted. At fresh startup, the hook can skip equivalent guidance when the
+direct parent PID matches the launcher and its fingerprint matches the hook's
+rule version, rule content, checkout and dynamic guidance. Installation paths
+in the provenance display are excluded. Resume, clear, compaction and mismatched
+launches still use normal hook context. Orc omits the launch fingerprint when
+the caller supplies a Codex config override.
 
 `orc diagnose <feature> [--json]` reads the main checkout's worker records,
 Codex and Claude transcripts, available exec logs, and guard denies within the
@@ -129,7 +147,9 @@ runs the gate tier on the integrated tree before commit through `orc gate`. The
 gate uses an exclusive private machine-wide JSON lock with owner metadata,
 sleeps between polls, recovers
 dead pids and pre-boot owners, streams both output channels and releases on
-command/error/handled exit.
+command/error/handled exit. `--timing` reports the time to acquire the lock and
+the time to observe command completion on stderr. It does not change the lock
+or log format.
 
 Use Worktrunk project hooks in `.config/wt.toml` as the deterministic gate before
 agent review: an approved `pre-merge` hook runs the project's validation and

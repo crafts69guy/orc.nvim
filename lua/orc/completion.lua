@@ -50,7 +50,7 @@ function M.fish()
 	end
 	for _, pair in ipairs({
 		{ "wt", "new merge apply remove list session" },
-		{ "pane", "start wait prompt review pause close prune review-begin" },
+		{ "pane", "start wait prompt review pause close prune review-begin validate" },
 		{ "inkdrop", "init inbox claim push pull lessons" },
 		{
 			"inkdrop-mcp",
@@ -74,6 +74,12 @@ function M.fish()
 		"complete -c orc -n '__fish_seen_subcommand_from pane' -l role -x -a 'implementer scoper'"
 	lines[#lines + 1] =
 		"complete -c orc -n '__fish_seen_subcommand_from pane' -l transport -x -a 'tui exec'"
+	lines[#lines + 1] =
+		"complete -c orc -n '__fish_seen_subcommand_from pane; and __fish_seen_subcommand_from start' -l risk -x -a 'non-risky risky'"
+	lines[#lines + 1] =
+		"complete -c orc -n '__fish_seen_subcommand_from pane; and __fish_seen_subcommand_from validate' -l check -r"
+	lines[#lines + 1] =
+		"complete -c orc -n '__fish_seen_subcommand_from pane; and __fish_seen_subcommand_from close' -l validated"
 	lines[#lines + 1] = "complete -c orc -n '__fish_seen_subcommand_from pane' -l until -x -a report"
 	for _, command in ipairs({ "close", "review-begin" }) do
 		lines[#lines + 1] = "complete -c orc -n '__fish_seen_subcommand_from pane; and __fish_seen_subcommand_from "
@@ -87,6 +93,7 @@ function M.fish()
 	for _, flag in ipairs({ "label", "log" }) do
 		lines[#lines + 1] = "complete -c orc -n '__fish_seen_subcommand_from gate' -l " .. flag .. " -r"
 	end
+	lines[#lines + 1] = "complete -c orc -n '__fish_seen_subcommand_from gate' -l timing"
 	for _, flag in ipairs({
 		"path",
 		"brief",

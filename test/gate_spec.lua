@@ -10,6 +10,48 @@ local function fixture()
 	return rt, root .. "/gate.lock"
 end
 
+local function stderr_output()
+	local lines = {}
+	Test.replace(io, "stderr", {
+		write = function(_, line)
+			lines[#lines + 1] = line
+			return true
+		end,
+		flush = function() end,
+	})
+	return lines
+end
+
+Test.test("gate timing separates queue and child and keeps timing out of the log", function()
+	local rt, lock = fixture()
+	local lines = stderr_output()
+	local now = 0
+	rt.clock = function()
+		return now
+	end
+	rt.write(lock, rt.encode({ pid = vim.uv.os_getpid() }))
+	rt.sleep = function(ms)
+		Test.eq(ms, 250)
+		now = now + ms
+		rt.remove(lock)
+	end
+	rt.stream = function(_, opts)
+		now = now + 73.2
+		assert(opts.on_stderr)("child stderr")
+		assert(opts.on_exit)({ code = 7, signal = 0, stdout = "", stderr = "" })
+		return { stop = function() end }
+	end
+	Test.eq(gate.run(rt, { "--timing", "--log", "output.log", "--", "true" }).code, 7)
+	Test.eq(#lines, 3)
+	local data = assert(lines[3]:match("^\norc gate: timing (.+)\n$"))
+	Test.eq(rt.decode(data), { queueMs = 250, commandMs = 73, exitCode = 7 })
+	Test.eq(rt.read(rt.path(rt.cwd, "output.log")), "child stderr")
+	Test.eq(rt.exists(lock), false)
+	Test.eq(gate.run(rt, { "--", "true" }).code, 7)
+	Test.eq(#lines, 4)
+	Test.eq(lines[4], "child stderr")
+end)
+
 Test.test("gate malformed or incomplete owners recover safely and wait only once", function()
 	for _, metadata in ipairs({
 		"",
@@ -47,6 +89,11 @@ end)
 Test.test("gate signal cancellation preserves another owner and stops its own child", function()
 	for _, waiting in ipairs({ true, false }) do
 		local rt, lock = fixture()
+		local lines = stderr_output()
+		local now = 0
+		rt.clock = function()
+			return now
+		end
 		local interrupt, finished, stopped
 		Test.replace(vim.uv, "new_signal", function()
 			return {
@@ -72,10 +119,17 @@ Test.test("gate signal cancellation preserves another owner and stops its own ch
 					}
 				end
 			end
-			rt.sleep = function()
+			rt.sleep = function(ms)
+				now = now + ms
 				interrupt(15)
 			end
-			Test.eq(gate.run(rt, { "--", "true" }).code, 143)
+			Test.eq(gate.run(rt, { "--timing", "--", "true" }).code, 143)
+			local data = assert(lines[#lines]:match("^orc gate: timing (.+)\n$"))
+			Test.eq(rt.decode(data), {
+				queueMs = waiting and 250 or 0,
+				commandMs = not waiting and 25 or nil,
+				exitCode = 143,
+			})
 			Test.eq(rt.exists(lock), waiting)
 			Test.eq(stopped == true, not waiting)
 		end, debug.traceback)

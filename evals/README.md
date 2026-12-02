@@ -16,7 +16,10 @@ This is a new benchmark series: establish with/without-plugin baselines on these
 Lua tasks. Historical JavaScript time/cost deltas are not directly comparable.
 Summarize saved runs with `orc eval summarize [aggregate-result.json]`.
 Reports exclude runs failing no-peek guards from means and include mean/median
-duration, outcome-only score, agent cost, judge cost and paired deltas.
+duration, outcome-only score, agent cost, judge cost and paired deltas. `accepted`
+shows full passes over all attempts and a percentage-point delta for paired arms.
+Failed, invalid and incomplete attempts stay in the denominator. An explicit
+saved pass, no execution error, and no no-peek violation are required.
 Arm rows show score and duration ranges (`min..max`). A delta row marks each range
 `separated` only when both arms have at least 2 runs and their ranges do not
 touch; `overlap` and `n<2` mean no measured difference. Use at least 5 runs per
@@ -90,6 +93,23 @@ Both cases check the saved Git state and reject recognizable `git commit`
 calls and shipper invocations in the trace. Bash matching is lexical. Quoted
 examples can match, and commands hidden in scripts or aliases can escape
 detection.
+
+For a workflow-change pilot, compare two plugin copies on the same fixture,
+model, current directory, permissions and user/project instructions. Record both
+rule hashes with `orc context --json`. Use `inline-small`, `boundary-typo`,
+`boundary-lock`, `batch-small`, `parallel-dispatch` and the pressure cases. Keep
+format errors, timeouts and invalid runs in the denominator for acceptance rate.
+Record elapsed time through the final acceptance checks, combined model usage
+including coordination, and findings that triggered a verified fix. `orc diagnose`
+accounts for workers with retained records. Include the main and external
+reviewer usage in the comparison separately when available. For gate costs,
+capture `orc gate --timing` stderr and use `queueMs` and `commandMs` separately.
+
+Use the model-free worker tests for validation of the Single TUI close route,
+including stale proof and invalid report cases. A live test of the new route
+needs a trusted Rex worker and cases with comparable targeted acceptance checks.
+The native routing eval and the model-free Rex smoke do not exercise this route
+end to end.
 
 The boundary scaffolds record the resolved Git executable in `check.lua` and
 stage the runner in `test/run.lua`. On macOS they resolve past the Apple Git

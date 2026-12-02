@@ -310,7 +310,7 @@ function M.plan(rt, request)
 	)
 	local flags, args, cwd = request.flags or {}, request.args or {}, request.cwd or rt.cwd
 	---@type table<string,string|false>
-	local env = { ORC = "1", ORC_ROLE = role }
+	local env = { ORC = "1", ORC_ROLE = role, ORC_CODEX_CONTEXT_FINGERPRINT = false }
 	if role == "main" then
 		env.ORC_ROLE = ""
 		env.ORC_PAIR, env.ORC_PANES = flags.pair and "1" or false, flags.panes and "1" or false
@@ -433,7 +433,18 @@ function M.plan(rt, request)
 	elseif role == "scoper" then
 		vim.list_extend(command, { "--sandbox", "read-only" })
 	else
-		local context = require("orc.hooks").context(run_rt, cwd)
+		local context, fingerprint = require("orc.hooks").context(run_rt, cwd)
+		if fingerprint then
+			env.ORC_CODEX_CONTEXT_FINGERPRINT = vim.uv.os_getpid() .. ":" .. fingerprint
+		end
+		for _, word in ipairs(args) do
+			if word == "--" then
+				break
+			elseif word:match("^%-c") or word == "--config" or word:match("^%-%-config=") then
+				env.ORC_CODEX_CONTEXT_FINGERPRINT = false
+				break
+			end
+		end
 		vim.list_extend(command, { "-c", "developer_instructions=" .. rt.encode(context) })
 		for _, file in ipairs(rt.list(rt.path(rt.root, "codex", "agents"))) do
 			if file:match("%.toml$") then

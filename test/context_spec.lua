@@ -1,6 +1,81 @@
 local hooks = require("orc.hooks")
 local runtime = require("orc.runtime")
 
+Test.test("context startup omits only guidance already injected by the Codex launcher", function()
+	local function fake(root, cwd, rule)
+		local rt = runtime.new({ root = root, cwd = cwd, env = { ORC = "1" } })
+		rt.read = function(path)
+			return path == root .. "/rules/orchestrator.md" and rule or nil
+		end
+		rt.exec = function()
+			return { code = 1, stdout = "", stderr = "", signal = 0 }
+		end
+		return rt
+	end
+	local checkout = fake("/checkout", "/repo", "Always run targeted checks.")
+	local _, fingerprint = hooks.context(checkout)
+	local installed = fake("/installed", "/repo", "Always run targeted checks.")
+	local launch_pid = 23456
+	local advertised = launch_pid .. ":" .. fingerprint
+	installed.env.ORC_CODEX_CONTEXT_FINGERPRINT = advertised
+	local function start(rt, source, parent_pid)
+		local out
+		Test.replace(vim.uv, "os_getppid", function()
+			return parent_pid or launch_pid
+		end, function()
+			out = hooks.run(rt, "session-start", rt.encode({ source = source })).out
+		end)
+		return out
+	end
+	assert(start(installed, "startup", 12345):find("/installed/bin/orc", 1, true))
+	assert(start(installed, "startup", 0):find("/installed/bin/orc", 1, true))
+	Test.eq(start(installed, "startup"), "")
+	for _, source in ipairs({ "resume", "clear", "compact", "fork", "unknown" }) do
+		assert(start(installed, source):find("/installed/bin/orc", 1, true))
+	end
+	assert(start(installed, nil):find("/installed/bin/orc", 1, true))
+	installed.env.ORC_LEVEL = "high"
+	assert(start(installed, "startup"):find("Level high", 1, true))
+	for _, other in ipairs({
+		fake("/installed", "/other-repo", "Always run targeted checks."),
+		fake("/installed", "/repo", "Different guidance."),
+	}) do
+		other.env.ORC_CODEX_CONTEXT_FINGERPRINT = advertised
+		assert(start(other, "startup"):find("/installed/bin/orc", 1, true))
+	end
+	assert(start(checkout, "startup"):find("/checkout/bin/orc", 1, true))
+end)
+
+Test.test(
+	"context native agent guard reserves validation operations for the orchestrator",
+	function()
+		local rt = runtime.new({ env = { ORC = "1" } })
+		rt.exec = function()
+			return { code = 1, stdout = "", stderr = "", signal = 0 }
+		end
+		local function guard(role, command)
+			return hooks.run(
+				rt,
+				"guard",
+				rt.encode({ agent_type = role, tool_name = "exec_command", tool_input = { cmd = command } })
+			).out
+		end
+		for _, command in ipairs({
+			"/checkout/bin/orc pane validate worker --path /task --check true",
+			"orc pane close worker --validated --path /task",
+			"orc pane close worker --path /task --validated=true",
+		}) do
+			for _, role in ipairs({ "orc:implementer", "orc:reviewer", "orc:scoper", "orc:comment-sicko" }) do
+				assert(guard(role, command):find('"deny"', 1, true))
+			end
+			Test.eq(guard("main", command), "")
+		end
+		Test.eq(guard("orc:reviewer", "orc pane close worker --path /task"), "")
+		Test.eq(guard("orc:reviewer", "orc pane close worker --path /task --validated=false"), "")
+		Test.eq(guard("orc:reviewer", "orc pane close worker --path /task -- --validated"), "")
+	end
+)
+
 local function fixture()
 	local rt = runtime.new()
 	rt.env = { ORC = "1" }

@@ -525,17 +525,21 @@ end
 
 ---Summarize an arm, excluding invalid runs from means while counting all errors.
 ---@param runs table[]
----@return table
+---@return table stats Contains accepted and acceptanceRate across all attempts; an empty arm has no rate.
 function M.arm_stats(runs)
 	local scores, times, costs = {}, {}, {}
-	local invalid, errors = 0, 0
+	local invalid, errors, accepted = 0, 0, 0
 	for _, run in ipairs(runs) do
-		if run.error then
+		local errored = run.error and run.error ~= vim.NIL
+		if errored then
 			errors = errors + 1
 		end
 		if M.invalid(run) then
 			invalid = invalid + 1
 		else
+			if run.passed == true and not errored then
+				accepted = accepted + 1
+			end
 			local score = M.outcome_score(run)
 			if type(score) == "number" then
 				scores[#scores + 1] = score
@@ -552,6 +556,8 @@ function M.arm_stats(runs)
 		runs = #runs,
 		invalid = invalid,
 		errors = errors,
+		accepted = accepted,
+		acceptanceRate = #runs > 0 and accepted / #runs or vim.NIL,
 		score = mean(scores),
 		meanSeconds = mean(times),
 		p50Seconds = median(times),
@@ -572,6 +578,7 @@ local function separation(a, b)
 end
 
 ---One row per case/arm, plus a with-minus-without delta for paired arms.
+---Acceptance rates are fractions; paired rows give the difference in rates.
 ---Arm rows carry `{min,max,n}` ranges; delta rows label each range
 ---`separated`, `overlap` or `n<2`.
 ---@param result table
@@ -590,7 +597,7 @@ function M.summarize(result)
 		if arms.with and arms.without then
 			---@type table<string,string|boolean|number|vim.NIL>
 			local row = { case = case.name, arm = "Δ with−without", delta = true }
-			for _, key in ipairs({ "score", "meanSeconds", "p50Seconds", "costUsd" }) do
+			for _, key in ipairs({ "score", "meanSeconds", "p50Seconds", "costUsd", "acceptanceRate" }) do
 				row[key] = delta(arms.with[key], arms.without[key])
 			end
 			for _, key in ipairs({ "scoreRange", "secondsRange" }) do
@@ -621,15 +628,15 @@ function M.format_summary(result)
 	local lines = {
 		"Lua benchmark series; establish a new baseline (not comparable to the former JavaScript suite).",
 		"",
-		"| case | arm | runs | invalid | errors | mean score | score range | mean s | p50 s | s range | mean $ |",
-		"|---|---|---|---|---|---|---|---|---|---|---|",
+		"| case | arm | runs | invalid | errors | mean score | score range | mean s | p50 s | s range | mean $ | accepted |",
+		"|---|---|---|---|---|---|---|---|---|---|---|---|",
 	}
 	local noisy = false
 	for _, row in ipairs(M.summarize(result)) do
 		noisy = noisy
 			or row.delta and (row.scoreRange ~= "separated" or row.secondsRange ~= "separated")
 		lines[#lines + 1] = string.format(
-			"| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |",
+			"| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |",
 			row.case,
 			row.arm,
 			row.delta and "" or row.runs,
@@ -640,7 +647,9 @@ function M.format_summary(result)
 			format_number(row.meanSeconds, 0, row.delta),
 			format_number(row.p50Seconds, 0, row.delta),
 			format_range(row.secondsRange, 0),
-			format_number(row.costUsd, 2, row.delta)
+			format_number(row.costUsd, 2, row.delta),
+			row.delta and (format_number(row.acceptanceRate * 100, 1, true) .. " pp")
+				or string.format("%d/%d", row.accepted, row.runs)
 		)
 	end
 	if noisy then

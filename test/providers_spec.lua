@@ -110,6 +110,39 @@ local function options(argv, flag)
 	end
 end
 
+Test.test("providers advertise injected context only for Codex with no caller override", function()
+	fixture(function(rt)
+		rt.env.ORC_CODEX_CONTEXT_FINGERPRINT = "inherited"
+		Test.replace(package.loaded, "orc.hooks", {
+			context = function()
+				return "workflow context", "current"
+			end,
+		}, function()
+			for _, args in ipairs({ {}, { "--", "-c" } }) do
+				local plan = providers.plan(rt, { kind = "codex", role = "main", args = args })
+				Test.eq(plan.env.ORC_CODEX_CONTEXT_FINGERPRINT, vim.uv.os_getpid() .. ":current")
+				assert(vim.tbl_contains(plan.argv, 'developer_instructions="workflow context"'))
+			end
+			for _, args in ipairs({
+				{ "-c", "some.option=1" },
+				{ "-cdeveloper_instructions=other" },
+				{ "-c=developer_instructions=other" },
+				{ "--config", "developer_instructions=other" },
+				{ "--config=developer_instructions=other" },
+			}) do
+				local plan = providers.plan(rt, { kind = "codex", role = "main", args = args })
+				Test.eq(plan.env.ORC_CODEX_CONTEXT_FINGERPRINT, false)
+			end
+			for _, request in ipairs({
+				{ kind = "claude", role = "main" },
+				{ kind = "codex", role = "implementer", workerFile = "/worker.json" },
+			}) do
+				Test.eq(providers.plan(rt, request).env.ORC_CODEX_CONTEXT_FINGERPRINT, false)
+			end
+		end)
+	end)
+end)
+
 Test.test(
 	"providers exec workers preserve sandbox, environment policy and literal prompts",
 	function()

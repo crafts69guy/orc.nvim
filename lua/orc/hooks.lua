@@ -123,6 +123,20 @@ local function command_kind(tokens, depth)
 		if verb == "merge" or verb == "apply" or verb == "remove" then
 			return "commit"
 		end
+	elseif executable == "orc" and tokens[index + 1] == "pane" then
+		local verb = tokens[index + 2]
+		if verb == "validate" then
+			return "rex-control"
+		elseif verb == "close" then
+			for position = index + 3, #tokens do
+				local flag = tokens[position]
+				if flag == "--" then
+					break
+				elseif flag == "--validated" or flag == "--validated=true" then
+					return "rex-control"
+				end
+			end
+		end
 	end
 	return nil
 end
@@ -270,16 +284,18 @@ end
 ---Recommends fast-check when a readable root package.json does not list it.
 ---@param rt orc.Runtime
 ---@param cwd? string
----@return string
+---@return string context
+---@return string fingerprint Checkout-specific guidance identity, excluding installation paths.
 function M.context(rt, cwd)
 	local source, rules, err = M.rule_source(rt)
 	assert(rules, source.path .. ": " .. tostring(err))
-	local text = {
+	local header = {
 		rules,
 		"CLI: `" .. rt.path(rt.root, "bin", "orc") .. "`.",
 		M.format_rule_source(source),
 		"Delegated workflow guide: `" .. rt.path(rt.root, "rules", "delegated-workflow.md") .. "`.",
 	}
+	local text = {}
 	local root = require("orc.worktrees").root(rt, cwd)
 	if root then
 		text[#text + 1] = "Scratch dir: " .. rt.path(root, ".scratch")
@@ -351,7 +367,9 @@ function M.context(rt, cwd)
 			.. flag.id
 			.. "). Use `orc inkdrop` for feature notes."
 	end
-	return table.concat(text, "\n\n")
+	local fingerprint =
+		vim.fn.sha256(rt.encode({ source.version, rules, rt.abspath(cwd or rt.cwd), text }))
+	return table.concat(vim.list_extend(header, text), "\n\n"), fingerprint
 end
 
 local function token_number(value)
@@ -438,8 +456,16 @@ function M.run(rt, event, input)
 	if event == "context" then
 		output = context_warning(rt, payload)
 	elseif event == "session-start" and (not rt.env.ORC_ROLE or rt.env.ORC_ROLE == "") then
+		local context, fingerprint = M.context(rt)
+		local advertised = rt.env.ORC_CODEX_CONTEXT_FINGERPRINT
+		if payload.source == "startup" and advertised then
+			local parent = vim.uv.os_getppid and vim.uv.os_getppid()
+			if parent and parent > 0 and advertised == parent .. ":" .. fingerprint then
+				return { code = 0, out = "" }
+			end
+		end
 		output =
-			{ hookSpecificOutput = { hookEventName = "SessionStart", additionalContext = M.context(rt) } }
+			{ hookSpecificOutput = { hookEventName = "SessionStart", additionalContext = context } }
 	elseif event == "guard" then
 		local tool = payload.tool_input or {}
 		local reason = M.decide(role, tool.command or tool.cmd)

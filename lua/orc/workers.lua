@@ -19,6 +19,8 @@ local TERMINAL_FLAVOR = TERMINAL_CREATOR .. ".shell"
 ---@field execFinished? boolean Runner has saved final usage and child exit status.
 ---@field role 'implementer'|'scoper' Missing roles in older records default to implementer.
 ---@field level 'default'|'high'|'max' ORC_LEVEL at start; missing levels default to default.
+---@field risk? 'non-risky'|'risky' Immutable declaration for this worker.
+---@field validation? {runId:string,baseline:string,eventRevision?:integer} Last successful targeted check on this run.
 ---@field sessionId string Rex session ID.
 ---@field here? boolean Whether launch used a split. Older records infer this from the live tiled layer.
 ---@field blockId? string Rex block created by this run.
@@ -177,6 +179,17 @@ local function save(rt, record, mode)
 	local ok, err = pcall(function()
 		local latest = read_record(rt, file)
 		local stale_event = false
+		if mode == "validation" then
+			assert(
+				latest
+					and latest.state ~= "closed"
+					and latest.runId == record.runId
+					and (not record.validation or latest.eventRevision == record.validation.eventRevision),
+				"orc pane validate: current run changed while storing evidence"
+			)
+			latest.validation = record.validation
+			record = latest
+		end
 		if mode == "new" and record.previousRunId then
 			assert(
 				latest
@@ -214,6 +227,7 @@ local function save(rt, record, mode)
 			else
 				assert(latest.runId == record.runId, "orc pane: current run changed while writing")
 				record.reviewPin = latest.reviewPin
+				record.validation = latest.validation
 				if record.transport == "exec" and mode ~= "exec" then
 					for _, field in ipairs({ "threadId", "usage", "exitCode", "rateLimited", "execFinished" }) do
 						if latest[field] ~= nil then
@@ -520,6 +534,7 @@ local function new_run(rt, record)
 		}
 	end
 	record.previousRunId = record.runId
+	record.validation = nil
 	record.previousReport = record.report or record.previousReport
 	serial = serial + 1
 	record.runId = vim.fn
@@ -591,6 +606,14 @@ local review_skills = { ["ponytail-review"] = true, ["ponytail-audit"] = true }
 -- Only a TUI implementer can take `pane review`; scopers and exec runs close without one.
 local function reviewable(record)
 	return record.role == "implementer" and record.transport == "tui"
+end
+
+local function validation_eligible(record)
+	return reviewable(record)
+		and record.risk == "non-risky"
+		and record.level == "default"
+		and not record.review
+		and not (record.reviewPin and record.reviewPin.runId == record.runId)
 end
 
 local function git(rt, path, ...)
@@ -1032,6 +1055,10 @@ local function start(rt, feature, task, values, file, servers)
 	)
 	local previous = read_record(rt, file)
 	if previous and previous.state ~= "closed" then
+		assert(
+			not values.risk or previous.risk == values.risk,
+			"orc pane start: worker risk declaration cannot change"
+		)
 		local layout
 		hinted(previous, function()
 			local client = client_for(rt, previous)
@@ -1085,6 +1112,7 @@ local function start(rt, feature, task, values, file, servers)
 		transport = transport,
 		role = role,
 		level = rt.env.ORC_LEVEL or "default",
+		risk = values.risk,
 		mcp = servers or {},
 		sessionId = session,
 		here = values.here == true,
@@ -1584,6 +1612,9 @@ local function wait_for(rt, record, timeout, until_report)
 							.. target
 							.. "; or "
 							.. independent_review_hint(record)
+						if validation_eligible(record) then
+							answer.validationEligible = true
+						end
 					elseif done then
 						answer.next = "after accepting the report: orc pane close " .. target
 					end
@@ -1757,7 +1788,7 @@ end
 
 ---@return string? refusal Why the worker still needs a review.
 ---@return {client:orc.RexClient, window?:string, outcome?:orc.WorkerLayout}? layout
-local function close_owned(rt, record, authorize)
+local function close_owned(rt, record, authorize, validated)
 	local client = client_for(rt, record)
 	assert(record.blockId, "orc pane: run has no confirmed owned block")
 	local process = client.block(record.sessionId, record.blockId, "process")
@@ -1767,21 +1798,106 @@ local function close_owned(rt, record, authorize)
 		"orc pane: process changed; refusing to close block"
 	)
 	verify_server(client, record)
+	local layout
+	if validated then
+		layout = closing_layout(rt, client, record)
+	end
 	local refusal = authorize(exited)
 	if refusal then
 		return refusal
 	end
-	local layout = closing_layout(rt, client, record)
+	if not validated then
+		layout = closing_layout(rt, client, record)
+	end
 	client.call("block.close", { block_id = record.blockId }, record.sessionId)
 	if layout then
 		return nil, { client = client, window = layout.window, outcome = layout.outcome }
 	end
 end
 
-local function close(rt, record, force, no_review, review)
+local function validation_ready(rt, record)
+	if record.state == "closed" or not record.blockId then
+		return false
+	end
+	local client = client_for(rt, record)
+	if not (snapshot(rt, client, record) and record.inputReady and record.reportStatus == "done") then
+		return false
+	end
+	verify_server(client, record)
+	return true
+end
+
+local function validate(rt, record, check)
+	assert(
+		validation_eligible(record),
+		"orc pane validate: requires a non-risky Single TUI implementer without a current review"
+	)
+	record.validation = nil
+	save(rt, record, "validation")
+	assert(
+		validation_ready(rt, record),
+		"orc pane validate: requires an acknowledged done report and an idle owned worker"
+	)
+	local run, revision, baseline = record.runId, record.eventRevision, fingerprint(rt, record.path)
+	local checked = rt.exec({ "sh", "-c", check }, { cwd = record.path })
+	local output =
+		vim.split((checked.stdout .. checked.stderr):gsub("\n$", ""), "\n", { plain = true })
+	local answer = {
+		status = "validation-failed",
+		task = record.task,
+		runId = run,
+		exitCode = checked.code,
+		output = table.concat(vim.list_slice(output, math.max(1, #output - 39)), "\n"),
+	}
+	if checked.code ~= 0 or checked.signal ~= 0 then
+		return result(rt, 1, answer)
+	end
+	assert(
+		validation_ready(rt, record)
+			and record.runId == run
+			and record.eventRevision == revision
+			and fingerprint(rt, record.path) == baseline,
+		"orc pane validate: worker or checkout changed during check"
+	)
+	record.validation = { runId = run, baseline = baseline, eventRevision = revision }
+	save(rt, record, "validation")
+	answer.status = "validated"
+	return result(rt, 0, answer)
+end
+
+local function validation_state_matches(rt, record)
+	local latest = read_record(rt, record_path(rt, record.root, record.task, record.path))
+	return latest
+		and latest.runId == record.runId
+		and latest.sessionId == record.sessionId
+		and latest.blockId == record.blockId
+		and latest.hostId == record.hostId
+		and latest.instanceId == record.instanceId
+		and latest.eventRevision == record.eventRevision
+		and latest.acknowledged
+		and latest.hookState == "idle"
+		and (latest.state == "idle" or latest.state == "done")
+end
+
+local function close(rt, record, force, no_review, review, validated)
 	local accepted, review_delta_kind
 	local function authorize(skip_self_review)
-		if review then
+		if validated then
+			local proof = record.validation
+			if
+				not (
+					validation_eligible(record)
+					and proof
+					and validation_ready(rt, record)
+					and proof.runId == record.runId
+					and proof.eventRevision == record.eventRevision
+					and fingerprint(rt, record.path) == proof.baseline
+					and validation_state_matches(rt, record)
+				)
+			then
+				return "orc pane close: no current validation for this worker; inspect the diff and rerun pane validate or review it"
+			end
+		elseif review then
 			local checked, value, delta = pcall(independent_review, rt, record, review)
 			if not checked then
 				return tostring(value) .. "; " .. independent_review_hint(record)
@@ -1806,7 +1922,7 @@ local function close(rt, record, force, no_review, review)
 	if force or already_closed then
 		refusal = authorize(true)
 	else
-		refusal, layout = hinted(record, close_owned, rt, record, authorize)
+		refusal, layout = hinted(record, close_owned, rt, record, authorize, validated)
 	end
 	if refusal then
 		return result(
@@ -1834,6 +1950,7 @@ local function close(rt, record, force, no_review, review)
 			task = record.task,
 			pane = record.blockId or rt.null,
 			reviewDelta = review_delta_kind,
+			validation = validated and "validated" or nil,
 		}, outcome or {})
 	)
 end
@@ -1988,7 +2105,7 @@ local function prune(rt, path)
 	return result(rt, 0, { status = "pruned", closed = closed, skipped = skipped })
 end
 
----Manage workers and pin independent reviews with machine-readable output.
+---Manage workers, targeted validation, and independent reviews with machine-readable output.
 ---@param rt orc.Runtime
 ---@param argv string[]
 ---@return table result Exit code, JSON stdout and diagnostics.
@@ -2016,7 +2133,32 @@ function M.run(rt, argv)
 			prompt = "string",
 			skill = "string",
 			target = "string",
+			risk = "string",
+			check = "string",
+			validated = "boolean",
 		})
+		assert(
+			not values.risk
+				or (command == "start" and (values.risk == "non-risky" or values.risk == "risky")),
+			"orc pane: --risk must be non-risky or risky and only applies to start"
+		)
+		local check = values.check
+		assert(
+			(command == "validate" and type(check) == "string" and vim.trim(check) ~= "")
+				or (command ~= "validate" and not check),
+			"orc pane validate: supply --check <command>"
+		)
+		assert(
+			not values.validated
+				or (command == "close" and not (values.review or values["no-review"] or values.force)),
+			"orc pane: --validated applies to close and cannot be combined with --review, --no-review or --force"
+		)
+		local role = rt.env.ORC_ROLE
+		assert(
+			not (command == "validate" or values.validated)
+				or (not rt.env.ORC_WORKER_FILE and (role == nil or role == "" or role == "main")),
+			"orc pane: validation is an orchestrator operation"
+		)
 		assert(not values.force or command == "close", "orc pane: --force only applies to close")
 		assert(
 			not values.review or command == "close" or command == "review-begin",
@@ -2120,8 +2262,10 @@ function M.run(rt, argv)
 				return review_begin(rt, record, values.review, values.prompt)
 			elseif command == "pause" then
 				return pause(rt, record)
+			elseif command == "validate" then
+				return validate(rt, record, check)
 			elseif command == "close" then
-				return close(rt, record, values.force, values["no-review"], values.review)
+				return close(rt, record, values.force, values["no-review"], values.review, values.validated)
 			end
 			error("orc pane: unknown command", 0)
 		end)

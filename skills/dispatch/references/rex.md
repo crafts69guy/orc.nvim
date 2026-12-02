@@ -39,6 +39,8 @@ outputs and verdicts in that report and accept both before closing.
   Codex and implementer are defaults; use `--role scoper` for read-only scoping
   or `--kind claude` to choose Claude. Transport defaults to `tui`; `exec` is
   Codex-only, records JSONL/usage, and supports start/wait/close without steering.
+  Declare `--risk non-risky` to make a Single TUI implementer eligible for the
+  validated close route. If the task becomes risky, follow independent review.
   Workers start no MCP servers; add `--mcp <name,...>` only when the brief needs
   one (for example `--mcp figma` for a design task).
 - Wait: `orc pane wait <task> --path <worktree> --until report --timeout 1800000`, using the
@@ -50,6 +52,7 @@ outputs and verdicts in that report and accept both before closing.
   exited, errored, or hit a rate limit, give the answers to a new TUI worker in its brief.
   A done report adds `next`: `orc pane review` for a TUI implementer's work run, then
   `orc pane close` after its review run (directly for scopers and exec workers).
+  `validationEligible: true` identifies a candidate for targeted validation.
   When the active level requires independent review, use `pane review-begin` to
   create the review package, then use the saved verdict with `close --review <file>`.
   After five idle minutes without that report it returns `turn-ended-no-report` with a hint.
@@ -78,21 +81,17 @@ outputs and verdicts in that report and accept both before closing.
   Use `--skill ponytail-audit` only when a whole-repo audit is asked.
   Its wait result adds `mode: "review"` and `readOnly`; `false` carries a `violation`
   because the checkout changed: inspect the diff before accepting anything.
-  Single (default) gives the initial diff one model review: non-risky diffs get only
-  self-review; risky diffs (security, concurrency, migrations, public APIs, fund safety)
-  get one independent review. For that initial diff, pin the checkout before
-  dispatching a reviewer and use the saved report to close after acceptance.
-  Otherwise, initial self-review stays required after the report, deterministic checks
-  and no-comments. After a fix round, run no-comments on the paths changed in that
-  round. For a risky task, self-review only those paths, taken from the follow-up
-  report and `git status`:
-  `orc pane review <task> --path <worktree> --target <paths changed in the round>`.
-  For a non-risky task, inspect the round's diff, rerun its targeted tests and close
-  with `--no-review`, recording those commands in the task log.
-  Use the same worker; never start a fresh native `orc:reviewer` unless the round
-  touches a new risky area. Keep high (Cascade) and max (Critique) review patterns.
-  The close gate compares the whole checkout and accepts only TypeScript or Lua
-  comment deletions after the last review.
+  Follow the delegated workflow guide for the initial review and fix rounds.
+  For independent review, pin the checkout before dispatching the reviewer.
+- Validate: `orc pane validate <task> --path <worktree> --check '<command>'`
+  runs a trusted targeted command on an eligible idle Single TUI implementer
+  with an acknowledged `done` report. Inspect the diff and finish no-comments
+  first. Choose a command that checks the agreed behavior. Successful
+  validation returns `status: "validated"` and binds the current run and Git
+  snapshot. If the run or checkout changes, rerun the check. A failed retry
+  invalidates earlier proof. Use self-review when the check provides insufficient
+  evidence. Keep independent review for risky diffs and the active review
+  patterns for Cascade and Critique.
 - Pause: `orc pane pause <task> --path <worktree>` sends Esc to a working worker and
   records the ended turn (or records a manual Esc). Resume with `orc pane prompt`;
   never type into a worker pane with `rex send`, which bypasses run IDs and reports.
@@ -104,18 +103,20 @@ outputs and verdicts in that report and accept both before closing.
   pass it with `--prompt` to catch wording that pre-judges findings. Start the
   reviewer after pinning succeeds. If the run or checkout changes, pin again
   with a new path and review the updated tree.
-- Close: `orc pane close <task> --path <worktree> [--review <file>]`. A live TUI
+- Close: `orc pane close <task> --path <worktree> [--review <file> | --validated]`. A live TUI
   implementer closes only after a done self-review of the checkout as it is now or
-  an accepted saved independent review passed with `--review <file>`. Close checks
-  the pinned path, run and checkout fingerprint. The orchestrator checks the verdict.
-  Without either, close returns `status: "not-reviewed"` naming the review command;
-  a missing or empty report file also returns `status: "not-reviewed"`.
+  an accepted saved independent review passed with `--review <file>`, or with
+  `--validated` when the current run and snapshot still match successful validation.
+  Close checks the retained evidence. The orchestrator checks the verdict or the
+  targeted check's result before accepting the patch. A successful validated
+  close returns `validation: "validated"` alongside `status: "closed"`.
   A delta since that review that only deletes whole comments in `.ts`, `.mts`,
   `.cts` or `.lua` files, with no directives, passes and the result carries
   `reviewDelta: "comments-only"`.
-  `--review` and `--no-review` are mutually exclusive. `--no-review` closes anyway:
-  use it for cleanup of an abandoned, stalled or failed task, or for a non-risky
-  fix round you verified; record why in the task log. If Rex restarted
+  `--validated` cannot be combined with `--review`, `--no-review` or `--force`.
+  `--review` and `--no-review` are mutually exclusive. Use `--no-review` for
+  cleanup of an abandoned, stalled or failed task, or after a non-risky fix
+  round with separate acceptance evidence. Record why in the task log. If Rex restarted
   or pane creation failed, close and start refuse the stranded record; after checking
   the pane is gone, add `--force` to mark it closed without touching Rex.
 - Prune: `orc pane prune --path <checkout>` closes successful exits and idle/done

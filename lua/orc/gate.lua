@@ -12,10 +12,11 @@ end
 ---Serialize heavy validation across checkouts, streaming both output channels.
 ---ORC_GATE_LOCK overrides the private cache lock; dead and pre-boot owners are recovered.
 ---@param rt orc.Runtime
----@param argv string[] Gate options followed by -- and the command argv.
+---@param argv string[] Gate options followed by -- and the command argv; --timing emits JSON to stderr after lock release.
 ---@return table result Child exit code; diagnostics are streamed to stderr.
 function M.run(rt, argv)
-	local flags, command = require("orc.args").command(argv, { label = "string", log = "string" })
+	local flags, command =
+		require("orc.args").command(argv, { label = "string", log = "string", timing = "boolean" })
 	local lock = rt.abspath(
 		rt.env.ORC_GATE_LOCK
 			or rt.path(
@@ -28,6 +29,8 @@ function M.run(rt, argv)
 	local owner =
 		{ pid = uv.os_getpid(), label = flags.label or command[1], cwd = rt.cwd, startedAt = os.time() }
 	local held, log, child, interrupted, finished, write_error
+	local acquired_at, command_started, command_finished
+	local stderr_at_line_start = true
 	local reaper = lock .. ".reap"
 	local reaping = false
 	local signals = {}
@@ -62,6 +65,9 @@ function M.run(rt, argv)
 		local ok, err = pcall(function()
 			local output = stderr and io.stderr or io.stdout
 			assert(output:write(chunk))
+			if flags.timing and stderr and chunk ~= "" then
+				stderr_at_line_start = chunk:sub(-1) == "\n"
+			end
 			output:flush()
 			if log then
 				assert(log:write(chunk))
@@ -91,6 +97,7 @@ function M.run(rt, argv)
 		local stat = uv.fs_stat(lock)
 		return stat and os.time() - stat.mtime.sec > 60
 	end
+	local queue_started = flags.timing and rt.clock() or nil
 	local ok, response = xpcall(function()
 		for _, name in ipairs({ "sigint", "sigterm", "sighup", "sigquit" }) do
 			local handle = assert(uv.new_signal())
@@ -107,6 +114,7 @@ function M.run(rt, argv)
 			local fd, err = uv.fs_open(lock, "wx", 384)
 			if fd then
 				held = true
+				acquired_at = flags.timing and rt.clock() or nil
 				local metadata = rt.encode(owner) .. "\n"
 				local written, problem = uv.fs_write(fd, metadata, 0)
 				local closed, close_error = uv.fs_close(fd)
@@ -159,6 +167,7 @@ function M.run(rt, argv)
 			)
 			log = assert(io.open(path, "w"))
 		end
+		command_started = flags.timing and rt.clock() or nil
 		child = rt.stream(command, {
 			cwd = rt.cwd,
 			on_stderr = function(chunk)
@@ -166,6 +175,7 @@ function M.run(rt, argv)
 			end,
 			on_exit = function(value)
 				finished = value
+				command_finished = flags.timing and rt.clock() or nil
 			end,
 		}, function(chunk)
 			emit(chunk, false)
@@ -185,8 +195,24 @@ function M.run(rt, argv)
 			err = "",
 		}
 	end, debug.traceback)
+	local queue_finished = queue_started and (acquired_at or rt.clock()) or nil
 	cleanup()
 	vim.api.nvim_del_autocmd(leave)
+	if queue_started and queue_finished then
+		pcall(function()
+			local fields = {
+				queueMs = math.floor(queue_finished - queue_started),
+				commandMs = command_started and command_finished and math.floor(
+					command_finished - command_started
+				) or nil,
+				exitCode = ok and response.code or nil,
+			}
+			io.stderr:write(
+				(stderr_at_line_start and "" or "\n") .. "orc gate: timing " .. rt.encode(fields) .. "\n"
+			)
+			io.stderr:flush()
+		end)
+	end
 	assert(ok, response)
 	return response
 end

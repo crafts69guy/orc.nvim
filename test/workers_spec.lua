@@ -4012,7 +4012,7 @@ Test.test("workers wait failures are JSON with a state and hint, never a traceba
 end)
 
 -- A ready TUI worker in a real temporary repository, so review fingerprints run real Git.
-local function review_fixture(kind, subdir)
+local function review_fixture(kind, subdir, extra)
 	local rt, state = fake()
 	local git_rt, exec = runtime.new({ cwd = rt.cwd }), rt.exec
 	local function git(...)
@@ -4058,12 +4058,230 @@ local function review_fixture(kind, subdir)
 		state.processCwd = path
 		args[#args + 1] = "--allow-subdir"
 	end
+	vim.list_extend(args, extra or {})
 	Test.eq(workers.run(rt, args).code, 0)
 	state.hook("UserPromptSubmit")
 	state.hook("Stop")
 	state.native = "idle"
 	return rt, state, git
 end
+
+local function validation_fixture()
+	local rt, state, git = review_fixture(nil, nil, { "--risk", "non-risky" })
+	rt.write(rt.cwd .. "/tracked.txt", "changed\n")
+	state.report()
+	local exec = rt.exec
+	rt.exec = function(argv, opts)
+		if argv[1] == "sh" and argv[2] == "-c" and argv[3] == "trusted check" then
+			Test.eq(opts.cwd, rt.cwd)
+			return state.check()
+		end
+		return exec(argv, opts)
+	end
+	state.check = function()
+		return { code = 0, signal = 0, stdout = "check ran\n", stderr = "" }
+	end
+	return rt, state, git
+end
+
+Test.test("workers validation records command success and requires explicit close", function()
+	local _, state = validation_fixture()
+	local info = state.run("wait").result
+	Test.eq(info.validationEligible, true)
+	assert(info.next:find("orc pane review task", 1, true))
+	local checked = state.run("validate", { "--check", "trusted check" })
+	Test.eq(
+		{ checked.code, checked.result.status, checked.result.output },
+		{ 0, "validated", "check ran" }
+	)
+	Test.eq(state.run("close").result.status, "not-reviewed")
+	local closed = state.run("close", { "--validated" })
+	Test.eq(
+		{ closed.code, closed.result.status, closed.result.validation },
+		{ 0, "closed", "validated" }
+	)
+end)
+
+Test.test("workers validation rejects stale or failed check evidence", function()
+	for _, change in ipairs({ "retry", "index", "working tree", "new run", "hook transition" }) do
+		local rt, state, git = validation_fixture()
+		local function validate()
+			return state.run("validate", { "--check", "trusted check" })
+		end
+		Test.eq(validate().result.status, "validated")
+		if change == "retry" then
+			state.check = function()
+				return { code = 2, signal = 0, stdout = "", stderr = "targeted failure" }
+			end
+			local failed = validate()
+			Test.eq(
+				{ failed.code, failed.result.exitCode, failed.result.output },
+				{ 1, 2, "targeted failure" }
+			)
+		elseif change == "index" then
+			git("add", "tracked.txt")
+		elseif change == "working tree" then
+			rt.write(rt.cwd .. "/tracked.txt", "changed again\n")
+		elseif change == "new run" then
+			Test.eq(state.run("prompt", { "--text", "fix" }).result.sent, true)
+			state.hook("UserPromptSubmit")
+			state.report()
+			state.hook("Stop")
+		else
+			state.hook("UserPromptSubmit")
+			state.hook("Stop")
+		end
+		Test.eq(state.run("close", { "--validated" }).code, 1)
+		Test.eq(state.closed, {})
+	end
+end)
+
+Test.test("workers validation refuses to run against ineligible or changed workers", function()
+	for _, scenario in ipairs({
+		"working",
+		"missing report",
+		"unacknowledged",
+		"risky",
+		"legacy",
+		"high",
+		"review",
+		"review pinned",
+		"tree changed during check",
+		"hook during check",
+		"server changed during status",
+		"wrong owner",
+		"mismatched declaration",
+	}) do
+		local rt, state = validation_fixture()
+		local record = state.record()
+		local calls = 0
+		local check = state.check
+		state.check = function()
+			calls = calls + 1
+			if scenario == "tree changed during check" then
+				rt.write(rt.cwd .. "/tracked.txt", "different\n")
+			elseif scenario == "hook during check" then
+				state.hook("UserPromptSubmit")
+				state.hook("Stop")
+			end
+			return check()
+		end
+		if scenario == "working" then
+			state.native = "working"
+		elseif scenario == "missing report" then
+			rt.remove(record.report)
+		elseif scenario == "unacknowledged" then
+			record.acknowledged = false
+		elseif scenario == "risky" then
+			record.risk = "risky"
+		elseif scenario == "legacy" then
+			record.risk = nil
+		elseif scenario == "high" then
+			record.level = "high"
+		elseif scenario == "review" then
+			record.review = { baseline = "test snapshot" }
+		elseif scenario == "review pinned" then
+			record.reviewPin = { runId = record.runId }
+		elseif scenario == "wrong owner" then
+			state.owner = { pid = state.pid + 1, name = state.processName }
+		elseif scenario == "server changed during status" then
+			local exec = rt.exec
+			rt.exec = function(argv, opts)
+				local response = exec(argv, opts)
+				if argv[2] == "block" and argv[8] == "program_status" then
+					state.instance = "other instance"
+				end
+				return response
+			end
+		elseif scenario == "mismatched declaration" then
+			Test.eq(state.start({ "--risk", "risky" }).code, 1)
+			Test.eq(state.record().risk, "non-risky")
+			record.risk = "risky"
+		end
+		state.store(record)
+		Test.eq(state.run("validate", { "--check", "trusted check" }).code, 1)
+		Test.eq(
+			calls,
+			(scenario == "tree changed during check" or scenario == "hook during check") and 1 or 0
+		)
+		Test.eq(state.run("close", { "--validated" }).code, 1)
+		Test.eq(state.closed, {})
+	end
+end)
+
+Test.test("workers validation rechecks the worker after the close layout lookup", function()
+	local _, state = validation_fixture()
+	local record = state.record()
+	record.here = true
+	state.store(record)
+	Test.eq(state.run("validate", { "--check", "trusted check" }).result.status, "validated")
+	local view = state.view
+	state.view = function()
+		state.hook("UserPromptSubmit")
+		state.native = "working"
+		return view()
+	end
+	Test.eq(state.run("close", { "--validated" }).code, 1)
+	Test.eq(state.closed, {})
+end)
+
+Test.test("workers validation refuses a turn that starts during the final fingerprint", function()
+	local rt, state = validation_fixture()
+	Test.eq(state.run("validate", { "--check", "trusted check" }).result.status, "validated")
+	local revision = state.record().eventRevision
+	local exec, injected = rt.exec, false
+	rt.exec = function(argv, opts)
+		local response = exec(argv, opts)
+		if not injected and argv[1] == "git" and argv[2] == "diff" and argv[3] == "--cached" then
+			injected = true
+			state.hook("UserPromptSubmit")
+			state.native = "working"
+		end
+		return response
+	end
+	local closed = state.run("close", { "--validated" })
+	Test.eq(injected, true)
+	assert(state.record().eventRevision > revision)
+	Test.eq({ closed.code, closed.result.status }, { 1, "not-reviewed" })
+	Test.eq(state.closed, {})
+end)
+
+Test.test("workers validation accepts the launcher's empty main role", function()
+	local rt, state = validation_fixture()
+	rt.env.ORC_ROLE = ""
+	Test.eq(state.run("validate", { "--check", "trusted check" }).result.status, "validated")
+end)
+
+Test.test("workers validation close accepts the launcher's empty main role", function()
+	local rt, state = validation_fixture()
+	Test.eq(state.run("validate", { "--check", "trusted check" }).result.status, "validated")
+	rt.env.ORC_ROLE = ""
+	Test.eq(state.run("close", { "--validated" }).result.validation, "validated")
+end)
+
+Test.test("workers validation options only apply to their command", function()
+	local rt, state = validation_fixture()
+	for _, flags in ipairs({ { "--force" }, { "--no-review" }, { "--review", "review.md" } }) do
+		Test.eq(state.run("close", vim.list_extend({ "--validated" }, flags)).code, 1)
+	end
+	Test.eq(state.run("wait", { "--risk", "risky" }).code, 1)
+	Test.eq(state.run("close", { "--check", "test" }).code, 1)
+	Test.eq(state.run("validate", { "--check", " " }).code, 1)
+	rt.env.ORC_WORKER_FILE = assert(state.file())
+	assert(
+		state
+			.run("validate", { "--check", "trusted check" }).result.stderr
+			:find("orchestrator operation", 1, true)
+	)
+	rt.env.ORC_WORKER_FILE = nil
+	rt.env.ORC_ROLE = "implementer"
+	assert(
+		state
+			.run("validate", { "--check", "trusted check" }).result.stderr
+			:find("orchestrator operation", 1, true)
+	)
+	Test.eq(state.closed, {})
+end)
 
 for _, route in ipairs({ "self", "follow-up", "independent" }) do
 	Test.test("workers close gate accepts comment deletions via " .. route, function()

@@ -778,6 +778,8 @@ Test.test("evals scores and statistics exclude peeking without hiding error coun
 			runs = 3,
 			invalid = 1,
 			errors = 1,
+			accepted = 0,
+			acceptanceRate = 0,
 			score = 0.75,
 			meanSeconds = 20,
 			p50Seconds = 20,
@@ -790,6 +792,34 @@ Test.test("evals scores and statistics exclude peeking without hiding error coun
 	Test.eq(eval.arm_stats({}).scoreRange, vim.NIL)
 	Test.eq(eval.arm_stats({ result_run(1, 5, 2) }).p50Seconds, 5)
 	Test.eq(eval.arm_stats({ { error = "no data" } }).costUsd, vim.NIL)
+end)
+
+Test.test("evals acceptance counts all attempts and distinguishes JSON null from errors", function()
+	local with = vim.json.decode([[
+		[
+			{"passed":true,"error":null,"score":1},
+			{"passed":true,"score":1},
+			{"passed":false,"score":1},
+			{"passed":null,"score":1},
+			{"score":1},
+			{"passed":true,"error":"timeout","score":1},
+			{"passed":true,"graders":[{"name":"no-peek-read","passed":false}]}
+		]
+	]])
+	local result =
+		{ cases = { { name = "pilot", arms = { with = with, without = { { passed = false } } } } } }
+	local rows = eval.summarize(result)
+	Test.eq(rows[1].errors, 1)
+	Test.eq(rows[1].invalid, 1)
+	Test.eq(rows[1].score, 1)
+	Test.eq(rows[1].accepted, 2)
+	Test.eq(rows[1].acceptanceRate, 2 / 7)
+	Test.eq(rows[3].acceptanceRate, 2 / 7)
+	Test.eq(eval.arm_stats({}).acceptanceRate, vim.NIL)
+	local summary = eval.format_summary(result)
+	assert(summary:find("| accepted |", 1, true))
+	assert(summary:find("| 2/7 |", 1, true))
+	assert(summary:find("| +28.6 pp |", 1, true))
 end)
 
 Test.test(

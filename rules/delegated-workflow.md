@@ -2,12 +2,17 @@
 
 ## Dispatch
 
-- Use `plan` for separable tasks. Use `dispatch` to run 2–3 independent substantial
-  tasks with disjoint files in their own worktrees. Review and merge serially.
+- Keep sequential work with one implementer. Use `plan` for separable tasks and
+  `dispatch` for 2–3 independent substantial tasks with disjoint ownership,
+  agreed contracts and individual acceptance checks. Review and merge serially.
+- Give implementer and reviewer the same brief. Quote the relevant user
+  requirements and updates verbatim before decisions, ownership and acceptance
+  criteria. Identify attached or quoted material as reference.
 - Pane mode is automatic inside Rex unless `--no-panes` or `ORC_PANES=0`.
   In pane mode, launch scopers and implementers through
   `orc pane start <feature> <task> --path <checkout> --brief <file> --role scoper|implementer`.
-  Codex is the default worker. Outside pane and pair modes, use native subagents.
+  Codex is the default worker. Use native subagents outside pane and pair modes,
+  or when Rex access fails before launch and no pane was created.
   The shipper is always native. Workers start MCP servers only when explicitly
   allowlisted with `--mcp <name,...>`.
 - For one task in the selected session checkout, add `--here --path <checkout>`.
@@ -17,7 +22,9 @@
   Keep one wait per worker. It follows `pane prompt [--queue]` and `pane review`
   to the newest run and lists replaced runs' reports in `previousRuns`. On
   `state: "wait-failed"`, follow the returned hint. See dispatch's Rex reference.
-- A delivery without acknowledgment is unconfirmed. Inspect before any retry.
+- A delivery without acknowledgment is unconfirmed. Reconcile the existing run
+  and pane before retrying. Before switching transports, confirm the original
+  writer is idle or absent.
 - For a task that edits or reads `.ts` or `.tsx` files, give the absolute path of
   [typescript-best-practices](../skills/typescript-best-practices/SKILL.md) in its
   brief and in any review prompt you write, since the skill never loads on its own.
@@ -62,14 +69,20 @@
 - If a native subagent has handed back its report and shows "waiting on
   its own background work", stop it with TaskStop and keep the report.
 - For an implementer pane, get the report, inspect the diff, run deterministic
-  checks, follow [no-comments](../skills/no-comments/SKILL.md) once the worker is
-  idle, complete the applicable review, then close the pane. The wait result's
-  `next` field names the review or close command. Use `orc pane close <task> --path
-  <checkout>` or `orc pane prune --path <checkout>` before reporting completion.
-  See dispatch's Rex reference for the close gate, `--review` and `--no-review`.
-- Single (default) gives the initial diff one model review: pane self-review
-  (`orc pane review`) when non-risky, one independent review when risky. Fix
-  rounds follow Follow-ups below.
+  checks, and follow [no-comments](../skills/no-comments/SKILL.md) once the worker
+  is idle. Complete the applicable verification or review before accepting the
+  patch and closing the pane. The wait result's `next` is a hint. Use the Rex
+  reference to choose the close command. Cleanup flags alone provide no
+  acceptance evidence.
+- Single (default) requires one independent review for risky diffs. For a TUI
+  implementer started with `--risk non-risky`, the orchestrator may accept a
+  non-risky diff through `orc pane validate <task> --path <checkout> --check <command>`
+  and `orc pane close <task> --path <checkout> --validated`. Choose a trusted
+  targeted command that checks the agreed result on that diff. Use a pane
+  self-review for a non-risky diff when the evidence is insufficient or that
+  validation route is unavailable.
+  If the diff becomes risky, use independent review. Fix rounds follow
+  Follow-ups below.
 - Cascade (high) escalates after a failed review round. Switch the worker to the
   other `--kind` or a stronger Claude model and record why.
 - Critique (max) uses two independent reviews in parallel where available for
@@ -105,10 +118,10 @@
 
 ## Follow-ups and handoff
 
-- After integration, run the applicable validation through the existing
-  `orc gate` on the exact tree that will be committed. Reuse a gate run when the
-  tree and required checks match. Run the affected checks again if integration or
-  fixes change that tree.
+- Run one gate on the integrated tree when possible. Reuse a gate result when
+  the tree and required checks match. Rerun affected checks when that tree
+  changes. Use `orc gate --timing` to record queue and command duration when
+  measuring duplicate work.
 - Log each dropped finding and each decision you make without the user in
   `.scratch/<feature>/log.md` as `Ruling: <what> — <why> — <cost if wrong>`.
   List every ruling in the handoff to the user.
@@ -118,12 +131,14 @@
   and check it before the next attempt. Give a new worker the original brief,
   the follow-ups and the last report. Record kind, level, model/effort and
   escalation reasons in the task log.
-- After a fix round, run no-comments on the paths it changed. For a risky task,
-  recheck with the same worker's `orc pane review --target <paths changed in the
-  round>`. For a non-risky task, skip the model recheck: inspect the round's diff,
-  rerun its targeted tests, then close with `--no-review` and record those
-  commands in the task log. Start a fresh native `orc:reviewer` only if the round
-  touches a new risky area.
+- After a fix round, run no-comments on the paths it changed. If a risky
+  change alters the premise of an independent finding, send the relevant diff
+  back for independent review. If it reaches a new risky area, start a fresh
+  independent reviewer. Otherwise use the same worker's
+  `orc pane review --target <paths changed in the round>` for the risky recheck.
+  For a non-risky round, inspect the diff and rerun targeted tests. Record the
+  acceptance evidence before closing with `--no-review`, or use fresh
+  `--validated` evidence when eligible.
 - The close gate accepts a delta since the last review that only deletes whole
   comments in TypeScript or Lua files, so a late no-comments deletion there
   needs no new review. Any other change
