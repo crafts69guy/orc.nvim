@@ -501,6 +501,24 @@ local function result(rt, code, value)
 	return { code = code, out = rt.encode(value) .. "\n", err = "", result = value }
 end
 
+local function quote_path(path)
+	return "'" .. path:gsub("[\\']", [['\%0']]) .. "'"
+end
+
+local function worker_target_args(task, path, ...)
+	local args = { "--path", path, ... }
+	if task:sub(1, 1) == "-" then
+		vim.list_extend(args, { "--", task })
+	else
+		table.insert(args, 1, task)
+	end
+	return args
+end
+
+local function worker_target_hint(task, path, ...)
+	return table.concat(worker_target_args(task, quote_path(path), ...), " ")
+end
+
 -- Rex-side failures can strand a record; tell the user how to release it locally.
 local function hinted(record, fn, ...)
 	local pending = not record.blockId and record.launchLabel
@@ -509,14 +527,14 @@ local function hinted(record, fn, ...)
 		local recovery = pending
 				and "; retry the same orc pane start to reconcile the pending launch. If the pane is gone, "
 			or "; "
+		local path = record.path:match("^[-/%w_.]+$") or quote_path(record.path)
+		local target = table.concat(worker_target_args(record.task, path, "--force"), " ")
 		error(
 			tostring(value)
 				.. recovery
 				.. "run orc pane close "
-				.. record.task
-				.. " --path "
-				.. record.path
-				.. " --force to mark it closed without touching Rex",
+				.. target
+				.. " to mark it closed without touching Rex",
 			0
 		)
 	end
@@ -720,12 +738,10 @@ local function review_match(rt, path, review)
 end
 
 local function independent_review_hint(record)
-	local target = record.task .. " --path " .. vim.fn.shellescape(record.path)
 	return "run no-comments on the current diff, then orc pane review-begin "
-		.. target
-		.. " --review <new-file> [--prompt <file>] to create the package for independent review; read and accept its verdict, then run orc pane close "
-		.. target
-		.. " --review <saved report>"
+		.. worker_target_hint(record.task, record.path, "--review", "<new-file>", "[--prompt <file>]")
+		.. " to create the package for independent review; read and accept its verdict, then run orc pane close "
+		.. worker_target_hint(record.task, record.path, "--review", "<saved report>")
 end
 
 local function require_new_review_file(file, kind)
@@ -1149,10 +1165,11 @@ local function start(rt, feature, task, values, file, servers)
 		assert(rt.env.REX_BLOCK, "orc pane: --here needs REX_BLOCK")
 		for _, worker in ipairs(M.collect(rt, path)) do
 			if worker.path == path and M.owns_checkout(worker) then
-				local command = "orc pane close " .. worker.task .. " --path " .. vim.fn.shellescape(path)
-				if worker.state == "error" then
-					command = command
-						.. " --no-review. If the worker has stopped and its pane is gone, use --force."
+				local failed = worker.state == "error"
+				local command = "orc pane close "
+					.. worker_target_hint(worker.task, path, failed and "--no-review" or nil)
+				if failed then
+					command = command .. ". If the worker has stopped and its pane is gone, use --force."
 				end
 				error("orc pane: close the existing pair worker first. Run " .. command, 0)
 			end
@@ -1585,7 +1602,8 @@ local function wait_for(rt, record, timeout, until_report)
 					}
 					-- The worker may still be ending its turn; the result carries the next step.
 					local done = evidence and record.reportStatus == "done"
-					local target = record.task .. " --path " .. vim.fn.shellescape(record.path)
+					local target = worker_target_hint(record.task, record.path)
+					local next_command
 					if record.review then
 						-- Detection, not prevention: the worker keeps its write tools during a review.
 						local fingerprinted, now = pcall(fingerprint, rt, record.path)
@@ -1598,6 +1616,7 @@ local function wait_for(rt, record, timeout, until_report)
 								.. record.path
 								.. (fingerprinted and "" or ": " .. tostring(now))
 						elseif done then
+							next_command = "close"
 							answer.next = "after accepting the review verdict: orc pane close "
 								.. target
 								.. "; send findings as one orc pane prompt follow-up instead"
@@ -1608,6 +1627,7 @@ local function wait_for(rt, record, timeout, until_report)
 						and record.state ~= "exited"
 						and record.state ~= "error"
 					then
+						next_command = "review"
 						answer.next = "after reading the report, inspecting the diff, running checks and no-comments once the worker is idle: orc pane review "
 							.. target
 							.. "; or "
@@ -1616,7 +1636,14 @@ local function wait_for(rt, record, timeout, until_report)
 							answer.validationEligible = true
 						end
 					elseif done then
+						next_command = "close"
 						answer.next = "after accepting the report: orc pane close " .. target
+					end
+					if next_command then
+						answer.nextArgv = vim.list_extend(
+							{ "orc", "pane", next_command },
+							worker_target_args(record.task, record.path)
+						)
 					end
 					if evidence and record.reportStatus == "needs-context" and not answer.violation then
 						if
@@ -1628,8 +1655,7 @@ local function wait_for(rt, record, timeout, until_report)
 							answer.next = "include the answers in the brief for a new TUI worker"
 						else
 							answer.next = "send answers to the same worker: orc pane prompt "
-								.. target
-								.. " --file <answer>"
+								.. worker_target_hint(record.task, record.path, "--file", "<answer>")
 						end
 					end
 					if record.state == "rate-limited" then
@@ -1651,10 +1677,8 @@ local function wait_for(rt, record, timeout, until_report)
 						evidence = false,
 						transcript = record.transcript,
 						hint = "worker transcript unchanged for 30+ minutes while working; check the pane for a running child process (a long test); if none, close with orc pane close "
-							.. record.task
-							.. " --path "
-							.. vim.fn.shellescape(record.path)
-							.. " --no-review, record why in the task log, then review and validate the diff yourself or restart the same brief",
+							.. worker_target_hint(record.task, record.path, "--no-review")
+							.. ", record why in the task log, then review and validate the diff yourself or restart the same brief",
 					}
 				end
 				if not connected then
@@ -1738,9 +1762,7 @@ local function unreviewed(rt, record)
 	return "orc pane close: "
 		.. (last and "the checkout changed after " .. (last.report and "saved review " .. last.report or "self-review run " .. last.runId) or "no done self-review for this implementer")
 		.. "; run no-comments on the current diff, then orc pane review "
-		.. record.task
-		.. " --path "
-		.. vim.fn.shellescape(record.path)
+		.. worker_target_hint(record.task, record.path)
 		.. " and wait for it, then close; or "
 		.. independent_review_hint(record)
 		.. "; pass --no-review only for an abandoned, stalled or failed task, an unavailable review skill, or a non-risky fix round the orchestrator verified (record why in the task log)"

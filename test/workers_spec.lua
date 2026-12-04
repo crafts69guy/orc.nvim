@@ -1,8 +1,13 @@
 local runtime = require("orc.runtime")
 local workers = require("orc.workers")
 
-local function fake()
+---@param checkout_name? string
+local function fake(checkout_name)
 	local root = assert(vim.uv.fs_realpath(Test.temp()))
+	if checkout_name then
+		root = root .. "/" .. checkout_name
+		assert(vim.uv.fs_mkdir(root, 448))
+	end
 	local rt = runtime.new({
 		cwd = root,
 		env = {
@@ -678,6 +683,90 @@ Test.test(
 	end
 )
 
+Test.test("workers command hints preserve a checkout path across shells", function()
+	local rt, state = fake([[space ' $- \middle\\]])
+	Test.eq(state.start().code, 0)
+	state.hook("UserPromptSubmit")
+	state.report()
+	Test.replace(vim.o, "shell", "fish", function()
+		local answer = state.run("wait", { "--until", "report", "--timeout", "0" }).result
+		local review = assert(answer.next:match("orc pane review task %-%-path (.-); or "))
+		state.instance = "restarted"
+		local refused = state.run("close").result.stderr
+		local close = assert(refused:match("orc pane close task %-%-path (.-) %-%-force"))
+		for _, shell in ipairs({
+			{ "sh" },
+			{ "bash", "--noprofile", "--norc" },
+			{ "zsh", "-f" },
+			{ "fish", "--no-config" },
+		}) do
+			if shell[1] == "sh" or vim.fn.executable(shell[1]) == 1 then
+				for _, path in ipairs({ review, close }) do
+					local argv = vim.list_extend(vim.deepcopy(shell), { "-c", "printf '%s\\n' " .. path })
+					local result = vim.system(argv, { env = { BASH_ENV = "", ENV = "" } }):wait()
+					assert(result.code == 0, shell[1] .. ": " .. (result.stderr or ""))
+					Test.eq(result.stdout, rt.cwd .. "\n")
+				end
+			end
+		end
+	end)
+end)
+
+Test.test("workers wait JSON exposes a complete command argv and omits incomplete hints", function()
+	local rt, state = fake([[space ' $- \middle\\]])
+	Test.eq(state.start().code, 0)
+	state.hook("UserPromptSubmit")
+	local function wait()
+		local response = require("orc.cli").run(
+			rt,
+			{ "pane", "wait", "task", "--path", rt.cwd, "--until", "report", "--timeout", "0" }
+		)
+		Test.eq(response.code, 0)
+		return rt.decode(response.out)
+	end
+	state.report()
+	Test.eq(wait().nextArgv, { "orc", "pane", "review", "task", "--path", rt.cwd })
+	state.report("needs-context")
+	local context = wait()
+	assert(context.next:find("orc pane prompt", 1, true))
+	Test.eq(context.nextArgv, nil)
+	state.report("partial")
+	local partial = wait()
+	Test.eq({ partial.next, partial.nextArgv }, {})
+end)
+
+Test.test("workers replay wait command hints for task names starting with a dash", function()
+	local rt, state = fake()
+	local cli = require("orc.cli")
+	local started = cli.run(rt, {
+		"pane",
+		"start",
+		"--path",
+		rt.cwd,
+		"--brief",
+		rt.cwd .. "/brief.md",
+		"--",
+		"feature",
+		"-task",
+	})
+	Test.eq(started.code, 0)
+	state.hook("UserPromptSubmit")
+	state.report()
+	state.hook("Stop")
+	state.native = "idle"
+	local wait = cli.run(rt, { "pane", "wait", "--path", rt.cwd, "--timeout", "0", "--", "-task" })
+	Test.eq(wait.code, 0)
+	local answer = rt.decode(wait.out)
+	local replayed = cli.run(rt, vim.list_slice(answer.nextArgv, 2))
+	assert(replayed.code == 0, replayed.result.stderr)
+	Test.eq(replayed.result.sent, true)
+	local target = assert(answer.next:match("orc pane review (.-); or "))
+	local result = vim.system({ "sh", "-c", "printf '%s\\n' " .. target }):wait()
+	Test.eq({ result.code, result.stdout }, { 0, "--path\n" .. rt.cwd .. "\n--\n-task\n" })
+	assert(answer.next:find(" --review <new-file> [--prompt <file>] -- -task", 1, true))
+	assert(answer.next:find(" --review <saved report> -- -task", 1, true))
+end)
+
 Test.test(
 	"workers report waits accept working reports and ignore native no-evidence blocks",
 	function()
@@ -976,6 +1065,7 @@ Test.test("workers exec runner persists metadata with hook evidence and terminal
 		Test.eq(response.result.state, code == 0 and "exited" or "error")
 		Test.eq(response.result.evidence, true)
 		Test.eq(response.result.status, "done")
+		Test.eq(response.result.nextArgv, { "orc", "pane", "close", "task", "--path", rt.cwd })
 		Test.eq(response.result.hint, nil)
 		Test.eq(state.record().usage, { input_tokens = 42 })
 		Test.eq(state.record().threadId, "abc")
@@ -5050,9 +5140,11 @@ Test.test("workers review wait reports whether the checkout stayed byte-identica
 	assert(
 		clean.next:find("after accepting the review verdict: orc pane close task --path '", 1, true)
 	)
+	Test.eq(clean.nextArgv, { "orc", "pane", "close", "task", "--path", rt.cwd })
 	rt.write(rt.cwd .. "/new file.txt", "edited\n")
 	local edited = wait()
 	Test.eq({ edited.readOnly, edited.next }, { false, nil })
+	Test.eq(edited.nextArgv, nil)
 	assert(edited.violation:find("checkout changed during review run " .. sent.runId, 1, true))
 	rt.write(rt.cwd .. "/new file.txt", "draft\n")
 	Test.eq(wait().readOnly, true)

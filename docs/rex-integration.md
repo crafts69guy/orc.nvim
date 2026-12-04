@@ -16,6 +16,9 @@ and follow-up prompts; exec currently supports start/wait/close only. See the
 `--here` can target another repository's checkout. Optional
 `--precheck '<cmd>'` runs in `--path` using `sh -c` before creation; failure returns
 `precheck-failed`, the exit code and the last 40 lines, with no pane or worker record.
+`pane validate --check '<cmd>'` also runs with `sh -c` in the worker checkout.
+Use POSIX shell syntax in both flags and explicitly invoke any other interpreter
+that a script requires.
 A missing or malformed Rex create reply leaves the launch pending. Orc looks for
 one terminal with the saved run label on the recorded Rex server and checks its
 process and checkout. Retrying the same `pane start` can recover the existing pane.
@@ -79,6 +82,10 @@ Validation, native user-action block, exit/error or timeout. Plain wait distingu
 `turn-ended-no-report` from `blocked`; a report wait returns it with a hint only after
 five idle minutes without the run's report.
 If a report wait times out before acknowledgment, its hint explains how to trust the hooks.
+When the `next` hint gives a complete primary review or close command, wait JSON
+also provides `nextArgv` as an array of strings starting with `orc`. Automation
+can pass that array directly to a subprocess after the preconditions in `next`
+are met. Hints that still need input, such as an answer file, omit `nextArgv`.
 
 ## Setup
 

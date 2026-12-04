@@ -136,8 +136,8 @@ and leaves product and preference decisions to you.
 | `orc pane prompt ... --queue` | Queue follow-ups on acknowledged working TUI workers; await hook acknowledgment |
 | `orc pane review <task> --path <dir> [--skill ponytail-review\|ponytail-audit] [--target <range\|paths>]` | Send an idle TUI worker a read-only review of its uncommitted diff (else `<base>...HEAD`). `pane wait` reports whether the checkout changed. Recheck fix-round paths with `--target` unless a new risky area requires independent review. |
 | `orc pane review-begin <task> --path <dir> --review <new-file> [--prompt <file>]` | Pin the current run and write its review package to `<new-file>.diff`. The JSON result gives the absolute `package` path. The checkout must have changes or task commits. Pass `--prompt` to check the reviewer prompt for wording that pre-judges findings. Save the verdict at `--review` and pass that path to `pane close --review` after accepting it. |
-| `orc pane validate <task> --path <dir> --check '<cmd>'` | Run a trusted targeted check in the checkout of an idle Single TUI implementer started with `--risk non-risky`. A successful check authorizes `close --validated` for the same run and Git fingerprint. |
-| `orc pane wait ... --until report` | Wait for a matching report, user-action block, exit/error, missing ACK or report, stall, or timeout. A done report adds `next` and may advertise `validationEligible`. Follows new runs and lists replaced ones in `previousRuns`. Failures return `state: "wait-failed"` with a `hint`. |
+| `orc pane validate <task> --path <dir> --check '<cmd>'` | Run a trusted targeted check with `sh -c` in the checkout of an idle Single TUI implementer started with `--risk non-risky`. A successful check authorizes `close --validated` for the same run and Git fingerprint. |
+| `orc pane wait ... --until report` | Wait for a matching report, user-action block, exit/error, missing ACK or report, stall, or timeout. A done report may provide a `next` hint with its primary command in `nextArgv`. The hint may be accompanied by `validationEligible`. Follows new runs and lists replaced ones in `previousRuns`. Failures return `state: "wait-failed"` with a `hint`. |
 | `orc pane pause <task> --path <dir>` | Interrupt a working TUI worker with Esc (or record a manual Esc); resume with `orc pane prompt` |
 | `orc gate [--label <name>] [--log <file>] [--timing] -- <cmd...>` | Serialize heavy commands across the machine, stream output, and optionally record logs or emit queue and command timing |
 | `orc status --json` | Feature/task/worker snapshot with warnings for shared stash entries, unclaimed task worktrees, and features ready to archive. Also usable outside Rex. |
@@ -260,6 +260,8 @@ subdirectory. `--here` also supports a checkout in another repository.
 failure returns `precheck-failed`, `exitCode` and the last 40 output lines without
 creating a pane or worker record. Check prerequisites that already exist, not a
 version bump or export assigned to the worker.
+Use POSIX shell syntax in `--precheck` and `--check`. For scripts that require
+another shell, name it explicitly, for example `--check 'bash scripts/check.bash'`.
 
 Run `orc pane wait --until report` with the harness's background execution. It
 continues through missing-evidence stops until the current run has a report with
