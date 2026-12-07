@@ -155,6 +155,10 @@ Run `orc --help` for arguments.
 On LuaJIT builds, `orc claude` and `orc codex` replace the Neovim launcher with
 the agent in the same process.
 
+Orc sets `NVIM_LOG_FILE` for Codex sessions and workers so Neovim startup
+warnings go to the system temp directory. It preserves an existing custom log
+path and uses `/dev/null` if it cannot create a temporary log.
+
 Choose `--level default|high|max` (or `ORC_LEVEL`; the flag wins):
 
 | Level | Routing after deterministic checks |

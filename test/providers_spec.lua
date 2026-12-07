@@ -207,6 +207,58 @@ Test.test("providers Codex bypasses daemon for all roles and Inkdrop modes", fun
 	end)
 end)
 
+Test.test("providers give Codex launches a writable Neovim log outside the checkout", function()
+	fixture(function(rt, state)
+		local temp, checkout = Test.temp(), Test.temp()
+		rt.cwd = checkout
+		Test.replace(vim.uv, "os_tmpdir", function()
+			return temp
+		end)
+		for _, scenario in ipairs({
+			{ role = "main", log = rt.path(vim.fn.stdpath("state"), "nvim.log") },
+			{ role = "implementer", transport = "tui", log = "nvim.log" },
+			{ role = "implementer", transport = "exec" },
+			{ role = "scoper", log = "" },
+		}) do
+			rt.env.NVIM_LOG_FILE = scenario.log
+			local env
+			if scenario.role == "main" then
+				Test.eq(cli.run(rt, { "codex", "--no-panes" }).code, 0)
+				env = state.launched[#state.launched].opts.env
+			else
+				env = providers.plan(rt, {
+					kind = "codex",
+					role = scenario.role,
+					transport = scenario.transport,
+				}).env
+			end
+			local log = env.NVIM_LOG_FILE
+			assert(type(log) == "string", "Codex launch needs a Neovim log path")
+			assert(vim.startswith(log, temp .. "/"), log)
+			local child = vim
+				.system({ "nvim", "--clean", "--headless", "+lua io.write(vim.env.NVIM_LOG_FILE)", "+qa" }, {
+					cwd = checkout,
+					env = { NVIM_LOG_FILE = log },
+					text = true,
+				})
+				:wait(5000)
+			Test.eq(child.code, 0)
+			Test.eq(child.stdout, log)
+			assert(vim.uv.fs_stat(log), "temporary log is missing")
+			Test.eq(vim.uv.fs_stat(rt.path(checkout, "nvim.log")), nil)
+		end
+		local custom_log = rt.path(temp, "custom.log")
+		rt.env.NVIM_LOG_FILE = custom_log
+		Test.eq(providers.plan(rt, { kind = "codex", role = "main" }).env.NVIM_LOG_FILE, custom_log)
+		Test.eq(providers.plan(rt, { kind = "claude", role = "main" }).env.NVIM_LOG_FILE, nil)
+		rt.env.NVIM_LOG_FILE = nil
+		Test.replace(vim.uv, "os_tmpdir", function()
+			return temp .. "/missing"
+		end)
+		Test.eq(providers.plan(rt, { kind = "codex", role = "main" }).env.NVIM_LOG_FILE, "/dev/null")
+	end)
+end)
+
 Test.test(
 	"providers scrub worker secrets while preserving harness auth and main environments",
 	function()

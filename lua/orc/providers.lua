@@ -294,6 +294,7 @@ end
 ---Shared mode performs a bounded connection/configuration preflight and never falls back to STDIO.
 ---Worker launches remove caller-known secret names except harness auth prefixes;
 ---Codex additionally filters secret patterns from model-run shell environments.
+---Codex launches send default Neovim logs to a file in the system temp directory.
 ---Claude high/max levels share elevated role models; explicit native models win.
 ---@param rt orc.Runtime
 ---@param request orc.ProviderRequest
@@ -334,6 +335,17 @@ function M.plan(rt, request)
 	---@type string[]
 	local command = { kind }
 	if kind == "codex" then
+		local log = rt.env.NVIM_LOG_FILE
+		local default_log = rt.path(vim.fn.stdpath("state"), "nvim.log")
+		if not log or log == "" or log == "nvim.log" or log == default_log then
+			local fd, path = vim.uv.fs_mkstemp(rt.path(vim.uv.os_tmpdir() or "/tmp", "orc-nvim-XXXXXX"))
+			log = "/dev/null"
+			if fd then
+				vim.uv.fs_close(fd)
+				log = path
+			end
+		end
+		env.NVIM_LOG_FILE = log
 		-- Keep hooks and model shell commands in the launch environment, not a shared daemon's.
 		command[#command + 1] = "--no-daemon"
 		if transport == "exec" then
