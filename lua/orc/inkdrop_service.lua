@@ -2,7 +2,7 @@ local M = {}
 local uv = vim.uv
 local LABEL = "io.crafts69guy.orc.inkdrop-mcp"
 local PREFIX = "orc inkdrop-mcp: "
-local INKDROP_PACKAGE_VERSION = "1.9.0"
+local INKDROP_PACKAGE_VERSION = "1.10.0"
 local locked
 local usage =
 	"usage: orc inkdrop-mcp install --proxy ABS --node ABS --backend ABS --port PORT [--credentials FILE] | start|stop|restart|status [--json] | enable|disable | migrate --provider claude|codex [--file ABS] [--apply] | rollback --provider claude|codex [--file ABS] | uninstall"
