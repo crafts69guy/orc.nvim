@@ -10,7 +10,7 @@ integration.
 
 - Codex: use apply_patch for edits and run shell commands with shell="fish" on macOS.
 - Do not overwrite user changes. Work only in your assigned ownership; do not
-  edit another task's files. Do not publish, push, or create a remote repository.
+  edit another task's files.
 - Documentation and exported Lua interfaces need LuaLS annotations.
 - Markdown is canonical for roles, rules and skills.
 - Before finishing, run the checks for your tier in
