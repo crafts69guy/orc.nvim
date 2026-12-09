@@ -2,301 +2,13 @@ local codec = require("orc.codec")
 local util = require("orc.util")
 local uv = require("luv")
 local M = {}
+local records = require("orc.workers.records")
 local review_delta = require("orc.review_delta")
-local serial = 0
 local statuses = { done = true, partial = true, ["needs-context"] = true, blocked = true }
 local TERMINAL_CREATOR = "com.superlogical.terminal"
 local TERMINAL_FLAVOR = TERMINAL_CREATOR .. ".shell"
 
----@class orc.Worker
----@field runId string Identity of the current prompt attempt.
----@field feature string Feature name.
----@field task string Task identifier.
----@field path string Canonical absolute checkout used by the worker; scopers do not own edits.
----@field root string Main checkout containing the durable record.
----@field kind 'claude'|'codex' Harness executable.
----@field transport 'tui'|'exec' Missing transports in older records default to tui.
----@field threadId? string Codex exec thread identity.
----@field usage? table<string,number> Last completed exec turn's token usage.
----@field rateLimited? boolean Exec errors indicated a usage or rate limit.
----@field execFinished? boolean Runner has saved final usage and child exit status.
----@field execHandshake? boolean Launch passes its run ID to the Exec runner.
----@field role 'implementer'|'scoper' Missing roles in older records default to implementer.
----@field level 'default'|'high'|'max' ORC_LEVEL at start; missing levels default to default.
----@field risk? 'non-risky'|'risky' Immutable declaration for this worker.
----@field validation? {runId:string,baseline:string,eventRevision?:integer} Last successful targeted check on this run.
----@field sessionId string Rex session ID.
----@field here? boolean Whether launch used a split. Older records infer this from the live tiled layer.
----@field blockId? string Rex block created by this run.
----@field launchLabel? string Unique Rex label for the original launch, absent on legacy records.
----@field windowId? string Rex window returned during creation.
----@field state string Observed worker lifecycle state.
----@field acknowledged boolean Whether UserPromptSubmit accepted this run marker.
----@field report string Run-specific report path.
----@field transcript? string Harness transcript path, retained across follow-up runs.
----@field brief string Original handoff file.
----@field hostId string Rex host identity.
----@field instanceId string Rex server instance identity.
----@field createdAt string UTC creation timestamp.
----@field updatedAt string Last state change timestamp.
----@field revision integer Atomic record revision.
----@field eventRevision? integer Revision of the latest applied hook state.
----@field hookState 'pending'|'working'|'blocked'|'idle' Independent harness lifecycle, never inferred from Rex status.
----@field previousRunId? string Previous accepted attempt used for compare-and-swap.
----@field previousReport? string Preserved historical report while delivery is pending.
----@field queued? boolean Follow-up queued behind a working turn; it is acknowledged only when that turn ends.
----@field reportStatus? 'done'|'partial'|'needs-context'|'blocked' Status in the matching report.
----@field process? {pid:integer,name:string,path?:string,script?:string} Captured terminal child identity.
----@field inputReady boolean Last observed readiness; always recomputed before input.
----@field nativeState? string Latest recognized root program status.
----@field nativeOwner? table|userdata Foreground owner, or JSON null when unavailable.
----@field blockedKind? string User action requested by the native program.
----@field exitCode? integer Last terminal child exit code.
----@field deliveryError? string Diagnostic for an unconfirmed terminal write.
----@field observationError? string Diagnostic for a failed live status observation.
----@field review? {skill:string,target:string,baseline:string,tree?:string,stagedFingerprint?:string} Read-only review run and its checkout baseline.
----@field reviewPin? {runId:string,report:string,baseline:string,tree?:string,stagedFingerprint?:string,started:number} Independent review requested before dispatch.
----@field reviewed? {runId?:string,report?:string,baseline:string,tree?:string,stagedFingerprint?:string} Last done review run or absolute saved report, kept across runs.
-
----Whether the worker record still owns its checkout. A failed worker may have left edits.
----@param worker orc.Worker
----@return boolean
-function M.owns_checkout(worker)
-	return worker.role ~= "scoper" and worker.state ~= "closed" and worker.state ~= "exited"
-end
-
-local function main_root(rt, cwd)
-	return assert(require("orc.worktrees").root(rt, cwd), "orc pane: not a git checkout")
-end
-
-local function key(task, path)
-	return codec.sha256(path .. "\0" .. task)
-end
-
-local function record_path(rt, root, task, path)
-	return rt.path(root, ".orc", "workers", key(task, path) .. ".json")
-end
-
-local function exec_lock(file, run_id)
-	return file .. "." .. run_id .. ".exec.lock"
-end
-
-local function read_record(rt, file)
-	local text, err = rt.read(file)
-	if not text then
-		assert(not err or err:find("ENOENT", 1, true), "orc pane: cannot read worker record")
-		return nil
-	end
-	local ok, record = pcall(rt.decode, text)
-	assert(ok and type(record) == "table", "orc pane: invalid worker record")
-	for _, field in ipairs({
-		"runId",
-		"path",
-		"root",
-		"feature",
-		"task",
-		"sessionId",
-		"kind",
-		"state",
-		"report",
-		"hostId",
-		"instanceId",
-	}) do
-		assert(type(record[field]) == "string", "orc pane: invalid worker record field " .. field)
-	end
-	if record.role == nil then
-		record.role = "implementer"
-	end
-	record.level = record.level or "default"
-	record.transport = record.transport or "tui"
-	assert(
-		record.transport == "tui" or record.transport == "exec",
-		"orc pane: invalid worker transport"
-	)
-	assert(
-		record.transport ~= "exec" or record.kind == "codex",
-		"orc pane: exec transport requires Codex"
-	)
-	assert(record.role == "implementer" or record.role == "scoper", "orc pane: invalid worker role")
-	return record
-end
-
--- The state lock is held for milliseconds, so an old directory is a crashed holder.
-local function stale_lock(lock)
-	local stat = uv.fs_stat(lock)
-	return stat ~= nil and os.time() - stat.mtime.sec > 60
-end
-
----@param rt orc.Runtime
----@param file string
----@param fn fun():any
----@param wait? boolean Wait briefly and reclaim an expired lock.
----@return any
-local function with_task_lock(rt, file, fn, wait)
-	local lock = file .. ".lock"
-	rt.mkdir(util.fs.dirname(file))
-	local deadline = rt.clock() + 5000
-	while not rt.mkdir_lock(lock) do
-		assert(
-			wait and rt.clock() < deadline,
-			"orc pane: another command holds this lock; remove "
-				.. lock
-				.. " if no orc command is running"
-		)
-		if stale_lock(lock) then
-			local reaper = lock .. ".reaper"
-			if rt.mkdir_lock(reaper) then
-				local ok, err = pcall(function()
-					if stale_lock(lock) then
-						rt.rmdir(lock)
-					end
-				end)
-				rt.rmdir(reaper)
-				assert(ok, err)
-			elseif stale_lock(reaper) then
-				rt.rmdir(reaper)
-			else
-				rt.sleep(25)
-			end
-		else
-			rt.sleep(25)
-		end
-	end
-	local ok, value = xpcall(fn, debug.traceback)
-	rt.remove(lock)
-	assert(ok, value)
-	return value
-end
-
----@param record orc.Worker
----@return string?
-local function exec_terminal_state(record)
-	if record.rateLimited then
-		return "rate-limited"
-	end
-	if record.execFinished then
-		return record.exitCode == 0 and "exited" or "error"
-	end
-end
-
-local function save(rt, record, mode, fields)
-	local file = record_path(rt, record.root, record.task, record.path)
-	local lock = file .. ".state.lock"
-	rt.mkdir(util.fs.dirname(file))
-	local deadline = rt.clock() + 5000
-	while not rt.mkdir_lock(lock) do
-		if stale_lock(lock) then
-			rt.remove(lock)
-		else
-			assert(
-				rt.clock() < deadline,
-				"orc pane: worker state lock is busy; remove " .. lock .. " if no orc command is running"
-			)
-			rt.sleep(25)
-		end
-	end
-	local ok, err = pcall(function()
-		local latest = read_record(rt, file)
-		local stale_event = false
-		if mode == "exec" then
-			assert(
-				latest and latest.runId == record.runId and latest.blockId == record.blockId,
-				"orc worker: current run changed while saving runner state"
-			)
-			if latest.state == "closed" then
-				return
-			end
-			for name, value in pairs(fields) do
-				latest[name] = value
-			end
-			record = latest
-		end
-		if mode == "validation" then
-			assert(
-				latest
-					and latest.state ~= "closed"
-					and latest.runId == record.runId
-					and (not record.validation or latest.eventRevision == record.validation.eventRevision),
-				"orc pane validate: current run changed while storing evidence"
-			)
-			latest.validation = record.validation
-			record = latest
-		end
-		if mode == "new" and record.previousRunId then
-			assert(
-				latest
-					and latest.runId == record.previousRunId
-					and latest.state ~= "closed"
-					and latest.eventRevision == record.eventRevision
-					and latest.hookState == record._authorizedHook
-					and latest.acknowledged,
-				"orc pane: hook authorization changed before paste"
-			)
-		end
-		if latest then
-			-- Closed wins; a lock-free observer's snapshot of a run a follow-up replaced is dropped.
-			if
-				(latest.state == "closed" and mode ~= "new")
-				or (mode == "snapshot" and latest.runId ~= record.runId)
-			then
-				for name in pairs(record) do
-					record[name] = nil
-				end
-				for name, value in pairs(latest) do
-					record[name] = value
-				end
-				return
-			end
-			if mode == "review-pin" then
-				assert(latest.runId == record.runId, "orc pane: current run changed while writing")
-				latest.reviewPin = record.reviewPin
-				record = latest
-			elseif mode == "new" then
-				assert(
-					latest.state == "closed" or latest.runId == record.previousRunId,
-					"orc pane: current run changed while writing"
-				)
-			else
-				assert(latest.runId == record.runId, "orc pane: current run changed while writing")
-				record.reviewPin = latest.reviewPin
-				record.validation = latest.validation
-				if record.transport == "exec" and mode ~= "exec" then
-					record.blockId = latest.blockId or record.blockId
-					record.windowId = latest.windowId or record.windowId
-					record.process = latest.process or record.process
-					for _, field in ipairs({ "threadId", "usage", "exitCode", "rateLimited", "execFinished" }) do
-						if latest[field] ~= nil then
-							record[field] = latest[field]
-						end
-					end
-				end
-				record.acknowledged = record.acknowledged or latest.acknowledged
-				stale_event = (latest.eventRevision or 0) > (record.eventRevision or 0)
-				if (mode == "snapshot" or mode == "event") and stale_event then
-					record.state = latest.state
-					record.inputReady = false
-				end
-				if mode ~= "event" or stale_event then
-					record.hookState = latest.hookState
-					record.transcript = latest.transcript
-				end
-				record.eventRevision = latest.eventRevision
-			end
-		end
-		if record.state ~= "closed" then
-			record.state = exec_terminal_state(record) or record.state
-		end
-		record.revision = (latest and latest.revision or 0) + 1
-		if mode == "event" and not stale_event then
-			record.eventRevision = record.revision
-		end
-		record.updatedAt = rt.now()
-		record._authorizedHook = nil
-		rt.write(file, rt.encode(record) .. "\n")
-	end)
-	rt.remove(lock)
-	assert(ok, err)
-end
+M.owns_checkout = records.owns_checkout
 
 local function local_block(client, record, block)
 	local listed = client.call("session.list_blocks", {}, record.sessionId)
@@ -414,8 +126,8 @@ local function process_matches(rt, process, record, block)
 		then
 			return false
 		end
-		local file = record_path(rt, record.root, record.task, record.path)
-		local text = rt.read(rt.path(exec_lock(file, record.runId), "ready.json"))
+		local file = records.record_path(rt, record.root, record.task, record.path)
+		local text = rt.read(rt.path(records.exec_lock(file, record.runId), "ready.json"))
 		if not text then
 			return false
 		end
@@ -481,7 +193,7 @@ local function snapshot(rt, client, record)
 	local ok, process = pcall(client.block, record.sessionId, record.blockId, "process")
 	if not ok then
 		record.state = "disconnected"
-		save(rt, record, "snapshot")
+		records.save(rt, record, "snapshot")
 		return false
 	end
 	local alive = process_matches(rt, process, record)
@@ -525,7 +237,8 @@ local function snapshot(rt, client, record)
 			end
 		end
 	end
-	local durable = read_record(rt, record_path(rt, record.root, record.task, record.path))
+	local durable =
+		records.read_record(rt, records.record_path(rt, record.root, record.task, record.path))
 	if durable and durable.runId == record.runId and durable.acknowledged then
 		record.acknowledged = true
 	end
@@ -553,7 +266,7 @@ local function snapshot(rt, client, record)
 	then
 		record.state = "turn-ended-no-report"
 	end
-	save(rt, record, "snapshot")
+	records.save(rt, record, "snapshot")
 	return record.state ~= "closed" and evidence
 end
 
@@ -608,31 +321,6 @@ local function hinted(record, fn, ...)
 		)
 	end
 	return value, extra
-end
-
-local function new_run(rt, record)
-	-- A follow-up replaces the review run; keep a done review so close can still match it.
-	if record.review and record.reportStatus == "done" then
-		record.reviewed = {
-			runId = record.runId,
-			baseline = record.review.baseline,
-			tree = record.review.tree,
-			stagedFingerprint = record.review.stagedFingerprint,
-		}
-	end
-	record.previousRunId = record.runId
-	record.validation = nil
-	record.previousReport = record.report or record.previousReport
-	serial = serial + 1
-	record.runId = codec
-		.sha256(record.path .. record.task .. rt.now() .. rt.clock() .. serial .. uv.os_getpid())
-		:sub(1, 24)
-	record.report = rt.path(record.path, ".orc", "reports", record.runId .. ".md")
-	record.state, record.acknowledged, record.reportStatus = "unconfirmed", false, nil
-	record.hookState, record.review = "pending", nil
-	record.reviewPin = nil
-	record.inputReady, record.nativeState, record.nativeOwner = false, nil, nil
-	record.createdAt = rt.now()
 end
 
 local function prompt_text(rt, record, body)
@@ -922,7 +610,7 @@ local function review_begin(rt, record, path, prompt)
 		stagedFingerprint = staged,
 		started = seconds + microseconds / 1000000,
 	}
-	local saved, err = pcall(save, rt, record, "review-pin")
+	local saved, err = pcall(records.save, rt, record, "review-pin")
 	if not saved then
 		rt.remove(package)
 		error(err, 0)
@@ -1051,7 +739,7 @@ local function reconcile_launch(rt, client, record)
 	verify_server(client, record)
 	record.blockId = candidate.block_id
 	record.windowId = type(candidate.window_id) == "string" and candidate.window_id or nil
-	save(rt, record)
+	records.save(rt, record)
 end
 
 ---@class orc.WorkerLayout
@@ -1097,7 +785,7 @@ local function tile(rt, client, record, new_block, window)
 	local ok, layout = pcall(function()
 		local cache = rt.env.XDG_CACHE_HOME or rt.path(assert(rt.env.HOME, "HOME is not set"), ".cache")
 		local file = rt.path(cache, "orc", "rex-layout", codec.sha256(record.sessionId))
-		return with_task_lock(rt, file, function()
+		return records.with_task_lock(rt, file, function()
 			local grid = require("orc.rex_grid")
 			local anchor = rt.env.REX_BLOCK
 			local layer, current_window = grid.find_layer(session_view(client, record.sessionId), anchor)
@@ -1138,7 +826,7 @@ local function start(rt, feature, task, values, file, servers)
 		transport ~= "exec" or (values.kind or "codex") == "codex",
 		"orc pane: exec transport requires --kind codex"
 	)
-	local previous = read_record(rt, file)
+	local previous = records.read_record(rt, file)
 	if previous and previous.state ~= "closed" then
 		assert(
 			not values.risk or previous.risk == values.risk,
@@ -1198,7 +886,7 @@ local function start(rt, feature, task, values, file, servers)
 		feature = feature,
 		task = task,
 		path = path,
-		root = main_root(rt, path),
+		root = records.main_root(rt, path),
 		kind = kind,
 		transport = transport,
 		role = role,
@@ -1222,7 +910,7 @@ local function start(rt, feature, task, values, file, servers)
 		end
 	end
 	assert(terminal, "orc pane: local terminal creator unavailable")
-	new_run(rt, record)
+	records.new_run(rt, record)
 	record.launchLabel = "orc:" .. record.runId .. ":" .. task:sub(1, 99)
 	record.execHandshake = transport == "exec" or nil
 	local launch = require("orc.providers").plan(rt, {
@@ -1254,7 +942,7 @@ local function start(rt, feature, task, values, file, servers)
 			end
 		end
 	end
-	save(rt, record, "new")
+	records.save(rt, record, "new")
 	local command, names = { "env" }, util.tbl_keys(launch.env)
 	table.sort(names)
 	for _, name in ipairs(names) do
@@ -1314,7 +1002,7 @@ local function start(rt, feature, task, values, file, servers)
 				"orc pane: create reply does not identify the launched terminal"
 			)
 			record.blockId, record.windowId = created.block_ids[1], created.window_id
-			save(rt, record)
+			records.save(rt, record)
 		else
 			local recovered, reason = pcall(reconcile_launch, rt, client, record)
 			if not recovered then
@@ -1371,11 +1059,11 @@ local function follow_up(rt, record, values, review)
 	local authorization =
 		{ runId = record.runId, eventRevision = record.eventRevision, owner = record.nativeOwner }
 	local authorized_hook = record.hookState
-	new_run(rt, record)
+	records.new_run(rt, record)
 	record.review = review
 	record.queued = queue or nil
 	record._authorizedHook = authorized_hook
-	save(rt, record, "new")
+	records.save(rt, record, "new")
 	local text = prompt_text(rt, record, body)
 	local sent, err = pcall(function()
 		client.call(
@@ -1405,7 +1093,7 @@ local function follow_up(rt, record, values, review)
 		end
 		assert(ready, "orc pane: native readiness changed after paste; Enter was not sent")
 		local durable = assert(
-			read_record(rt, record_path(rt, record.root, record.task, record.path)),
+			records.read_record(rt, records.record_path(rt, record.root, record.task, record.path)),
 			"orc pane: run disappeared after paste"
 		)
 		assert(
@@ -1425,7 +1113,7 @@ local function follow_up(rt, record, values, review)
 	end)
 	if not sent then
 		record.deliveryError = "terminal write was not confirmed"
-		save(rt, record, "snapshot")
+		records.save(rt, record, "snapshot")
 	end
 	local answer = {
 		status = queue and sent and "queued" or "unconfirmed",
@@ -1505,7 +1193,7 @@ local function pause(rt, record)
 		end
 	end
 	record.hookState = "idle"
-	save(rt, record, "event")
+	records.save(rt, record, "event")
 	snapshot(rt, client, record)
 	return answer(record.hookState == "idle" and "paused" or "not-paused")
 end
@@ -1517,14 +1205,14 @@ end
 ---@param file string Absolute durable worker record path.
 ---@return table result Child exit status and diagnostics; progress is streamed to stdout.
 function M.worker_run(rt, file)
-	local record = assert(read_record(rt, file), "orc worker: missing record")
+	local record = assert(records.read_record(rt, file), "orc worker: missing record")
 	local run_id = record.runId
 	assert(
 		record.transport == "exec" and not record.execFinished,
 		"orc worker: expected an unfinished exec worker"
 	)
 	assert(
-		file == record_path(rt, record.root, record.task, record.path)
+		file == records.record_path(rt, record.root, record.task, record.path)
 			and rt.env.ORC_WORKER_FILE == file,
 		"orc worker: record path mismatch"
 	)
@@ -1541,10 +1229,10 @@ function M.worker_run(rt, file)
 		assert(uv.fs_realpath(rt.cwd) == record.path, "orc worker: launch checkout mismatch")
 	end
 	local deadline = launch_deadline(rt, record)
-	local lock = exec_lock(file, run_id)
+	local lock = records.exec_lock(file, run_id)
 	assert(rt.mkdir_lock(lock), "orc worker: exec runner already active")
 	local ok, response = pcall(function()
-		record = assert(read_record(rt, file), "orc worker: missing record")
+		record = assert(records.read_record(rt, file), "orc worker: missing record")
 		assert(record.runId == run_id, "orc worker: current run changed during launch")
 		assert(not record.execFinished, "orc worker: expected an unfinished exec worker")
 		assert(
@@ -1558,7 +1246,7 @@ function M.worker_run(rt, file)
 		end
 		while not record.blockId and record.state ~= "closed" and rt.clock() < deadline do
 			rt.sleep(25)
-			record = assert(read_record(rt, file), "orc worker: missing record")
+			record = assert(records.read_record(rt, file), "orc worker: missing record")
 			assert(record.runId == run_id, "orc worker: current run changed during launch")
 		end
 		assert(
@@ -1583,7 +1271,7 @@ function M.worker_run(rt, file)
 			launch,
 			rt.path(record.path, ".orc", "runs", run_id .. ".jsonl"),
 			function(fields)
-				save(rt, record, "exec", fields)
+				records.save(rt, record, "exec", fields)
 			end
 		)
 	end)
@@ -1648,7 +1336,7 @@ local function wait_for(rt, record, timeout, until_report)
 	local deadline = started + timeout
 	local last_snapshot = started
 	local ended_since
-	local file = record_path(rt, record.root, record.task, record.path)
+	local file = records.record_path(rt, record.root, record.task, record.path)
 	-- A follow-up (queued or not) replaces the run on this record; keep waiting for the newest.
 	-- acknowledged: a replaced run's report is identified by its Run line, not by the hook.
 	local run, followed = { runId = record.runId, report = record.report, acknowledged = true }, {}
@@ -1656,7 +1344,7 @@ local function wait_for(rt, record, timeout, until_report)
 		connect()
 		repeat
 			local disk =
-				assert(read_record(rt, file), "orc pane: worker record disappeared while waiting")
+				assert(records.read_record(rt, file), "orc pane: worker record disappeared while waiting")
 			if disk.runId ~= run.runId then
 				followed[#followed + 1] = run
 				run = { runId = disk.runId, report = disk.report, acknowledged = true }
@@ -1674,7 +1362,7 @@ local function wait_for(rt, record, timeout, until_report)
 			end
 			local terminal_state = record.transport == "exec"
 				and record.execFinished
-				and exec_terminal_state(record)
+				and records.exec_terminal_state(record)
 			if terminal_state or changed or not connected or rt.clock() - last_snapshot >= 5000 then
 				changed = false
 				local evidence
@@ -1981,7 +1669,7 @@ local function validate(rt, record, check)
 		"orc pane validate: requires a non-risky Single TUI implementer without a current review"
 	)
 	record.validation = nil
-	save(rt, record, "validation")
+	records.save(rt, record, "validation")
 	assert(
 		validation_ready(rt, record),
 		"orc pane validate: requires an acknowledged done report and an idle owned worker"
@@ -2008,13 +1696,14 @@ local function validate(rt, record, check)
 		"orc pane validate: worker or checkout changed during check"
 	)
 	record.validation = { runId = run, baseline = baseline, eventRevision = revision }
-	save(rt, record, "validation")
+	records.save(rt, record, "validation")
 	answer.status = "validated"
 	return result(rt, 0, answer)
 end
 
 local function validation_state_matches(rt, record)
-	local latest = read_record(rt, record_path(rt, record.root, record.task, record.path))
+	local latest =
+		records.read_record(rt, records.record_path(rt, record.root, record.task, record.path))
 	return latest
 		and latest.runId == record.runId
 		and latest.sessionId == record.sessionId
@@ -2084,9 +1773,9 @@ local function close(rt, record, force, no_review, review, validated)
 			record.reviewed = accepted
 		end
 		record.state = "closed"
-		save(rt, record)
+		records.save(rt, record)
 		-- Best effort: the allowlisted MCP config can carry credentials.
-		local file = record_path(rt, record.root, record.task, record.path)
+		local file = records.record_path(rt, record.root, record.task, record.path)
 		pcall(rt.remove, (file:gsub("%.json$", "")) .. ".mcp.json")
 	end
 	local outcome = layout and (layout.outcome or tile(rt, layout.client, record, nil, layout.window))
@@ -2106,37 +1795,13 @@ end
 ---Read worker records, including pair-mode workers that have no plan task.
 ---@param rt orc.Runtime
 ---@param cwd? string
----@param opts? {durable_only?: boolean} Set durable_only to read recorded states without querying Rex.
+---@param opts? orc.WorkerCollectOptions
 ---@return orc.Worker[]
 ---@return string[] skipped Paths with mismatched or missing record identities.
 function M.collect(rt, cwd, opts)
-	local root = main_root(rt, cwd or rt.cwd)
-	local dir, workers, skipped = rt.path(root, ".orc", "workers"), {}, {}
-	local refresh = not (opts and opts.durable_only)
-	for _, name in ipairs(rt.list(dir)) do
-		if name:match("^[%x]+%.json$") then
-			local file = rt.path(dir, name)
-			local record = read_record(rt, file)
-			if
-				record
-				and record.root == root
-				and record_path(rt, root, record.task, record.path) == file
-			then
-				if refresh and record.state ~= "closed" and record.blockId then
-					local ok, err = pcall(function()
-						snapshot(rt, client_for(rt, record), record)
-					end)
-					if not ok then
-						record.state, record.observationError = "disconnected", tostring(err)
-					end
-				end
-				workers[#workers + 1] = record
-			else
-				skipped[#skipped + 1] = file
-			end
-		end
-	end
-	return workers, skipped
+	return records.collect(rt, cwd, opts, function(record)
+		snapshot(rt, client_for(rt, record), record)
+	end)
 end
 
 ---Acknowledge only matching worker hook events; a queued terminal write is not delivery.
@@ -2154,14 +1819,15 @@ function M.event(rt, input)
 		input = rt.decode(input)
 	end
 	assert(type(input) == "table", "orc worker: invalid hook input")
-	local record = assert(read_record(rt, rt.env.ORC_WORKER_FILE), "orc worker: missing record")
+	local record =
+		assert(records.read_record(rt, rt.env.ORC_WORKER_FILE), "orc worker: missing record")
 	local deadline = launch_deadline(rt, record)
 	while not record.blockId and record.state ~= "closed" and rt.clock() < deadline do
 		rt.sleep(25)
-		record = assert(read_record(rt, rt.env.ORC_WORKER_FILE), "orc worker: missing record")
+		record = assert(records.read_record(rt, rt.env.ORC_WORKER_FILE), "orc worker: missing record")
 	end
 	assert(
-		rt.env.ORC_WORKER_FILE == record_path(rt, record.root, record.task, record.path),
+		rt.env.ORC_WORKER_FILE == records.record_path(rt, record.root, record.task, record.path),
 		"orc worker: record path mismatch"
 	)
 	assert(
@@ -2212,7 +1878,7 @@ function M.event(rt, input)
 	else
 		return { code = 0, out = "", err = "" }
 	end
-	save(rt, record, "event")
+	records.save(rt, record, "event")
 	return { code = 0, out = "", err = "" }
 end
 
@@ -2220,10 +1886,10 @@ local function prune(rt, path)
 	local closed, skipped = {}, {}
 	for _, worker in ipairs(M.collect(rt, path)) do
 		if worker.state ~= "closed" then
-			local file = record_path(rt, worker.root, worker.task, worker.path)
+			local file = records.record_path(rt, worker.root, worker.task, worker.path)
 			local layout, layout_reason
-			local ok, reason = pcall(with_task_lock, rt, file, function()
-				worker = assert(read_record(rt, file), "orc pane: worker not found")
+			local ok, reason = pcall(records.with_task_lock, rt, file, function()
+				worker = assert(records.read_record(rt, file), "orc pane: worker not found")
 				local evidence = snapshot(rt, client_for(rt, worker), worker)
 				local completed = (worker.state == "idle" or worker.state == "done")
 					and worker.reportStatus == "done"
@@ -2370,7 +2036,7 @@ function M.run(rt, argv)
 			(command == "start" and #pos == 2 and values.brief) or (command ~= "start" and #pos == 1),
 			"orc pane: invalid arguments"
 		)
-		local root = main_root(rt, path)
+		local root = records.main_root(rt, path)
 		if command == "start" then
 			local checkout =
 				assert(require("orc.worktrees").checkout(rt, path), "orc pane: not a git checkout")
@@ -2381,14 +2047,14 @@ function M.run(rt, argv)
 					.. "; use --allow-subdir to override"
 			)
 		end
-		local file = record_path(rt, root, task, path)
+		local file = records.record_path(rt, root, task, path)
 		if command == "wait" then
-			local record = assert(read_record(rt, file), "orc pane: worker not found")
+			local record = assert(records.read_record(rt, file), "orc pane: worker not found")
 			local timeout = tonumber(values.timeout or "1800000")
 			assert(timeout and timeout >= 0, "orc pane: invalid timeout")
 			return wait_for(rt, record, timeout, values["until"] == "report")
 		end
-		return with_task_lock(rt, file, function()
+		return records.with_task_lock(rt, file, function()
 			if command == "start" then
 				assert(
 					pos[1]:match("^[%w_.%-]+$") and not pos[1]:match("^%.+$"),
@@ -2396,7 +2062,7 @@ function M.run(rt, argv)
 				)
 				return start(rt, pos[1], task, values, file, servers)
 			end
-			local record = assert(read_record(rt, file), "orc pane: worker not found")
+			local record = assert(records.read_record(rt, file), "orc pane: worker not found")
 			if command == "prompt" then
 				assert((values.text ~= nil) ~= (values.file ~= nil), "orc pane: supply --text or --file")
 				return follow_up(rt, record, values)
