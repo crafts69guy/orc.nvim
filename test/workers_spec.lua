@@ -4046,6 +4046,23 @@ Test.test(
 	end
 )
 
+Test.test("workers refuse Enter when the child process changes after paste", function()
+	local _, state = fake()
+	state.ack = true
+	state.start()
+	state.hook("Stop")
+	state.native = "idle"
+	state.foreground = { pid = state.pid, name = state.processName }
+	state.onPaste = function()
+		state.childOverride = { pid = 99, name = "codex", path = "/bin/codex" }
+	end
+	local result = state.run("prompt", { "--text", "payload" }).result
+	Test.eq(#state.writes, 1)
+	Test.eq(state.enter, nil)
+	Test.eq(result.sent, false)
+	assert(result.message:find("orc pane: process changed after paste", 1, true), result.message)
+end)
+
 Test.test(
 	"workers new run CAS refuses intervening permissions closure and missing authorization before paste",
 	function()
