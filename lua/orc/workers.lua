@@ -310,12 +310,16 @@ local function hinted(record, fn, ...)
 			or "; "
 		local path = record.path:match("^[-/%w_.]+$") or quote_path(record.path)
 		local target = table.concat(worker_target_args(record.task, path, "--force"), " ")
+		local close_hint = record.transport == "tui"
+				and record.blockId
+				and " to close the owned pane when Rex verifies it, or release the record otherwise"
+			or " to mark it closed without touching Rex"
 		error(
 			tostring(value)
 				.. recovery
 				.. "run orc pane close "
 				.. target
-				.. " to mark it closed without touching Rex"
+				.. close_hint
 				.. (legacy and ". Close any remaining Rex pane manually." or ""),
 			0
 		)
@@ -1755,11 +1759,24 @@ local function close(rt, record, force, no_review, review, validated)
 		end
 	end
 	local already_closed = record.state == "closed"
-	local refusal, layout
-	if force or already_closed then
+	local refusal, layout, warning
+	local pane_closed = false
+	if force and not already_closed and record.transport == "tui" and record.blockId then
+		local ok, value, owned_layout = pcall(close_owned, rt, record, function()
+			return authorize(true)
+		end, false)
+		if ok then
+			refusal, layout = value, owned_layout
+			pane_closed = not refusal
+		else
+			warning = tostring(value)
+			refusal = authorize(true)
+		end
+	elseif force or already_closed then
 		refusal = authorize(true)
 	else
 		refusal, layout = hinted(record, close_owned, rt, record, authorize, validated)
+		pane_closed = not refusal
 	end
 	if refusal then
 		return result(
@@ -1786,6 +1803,8 @@ local function close(rt, record, force, no_review, review, validated)
 			status = "closed",
 			task = record.task,
 			pane = record.blockId or rt.null,
+			paneClosed = pane_closed,
+			warning = warning,
 			reviewDelta = review_delta_kind,
 			validation = validated and "validated" or nil,
 		}, outcome or {})

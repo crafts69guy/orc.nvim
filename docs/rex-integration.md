@@ -22,8 +22,11 @@ that a script requires.
 A missing or malformed Rex create reply leaves the launch pending. Orc looks for
 one terminal with the saved run label on the recorded Rex server and checks its
 process and checkout. Retrying the same `pane start` can recover the existing pane.
-While ownership is unresolved, it sends no new create request. If you confirm the
-pane is gone, `pane close --force` releases the pending record locally.
+While ownership is unresolved, it sends no new create request.
+`pane close --force` closes a TUI pane when Rex verifies ownership. If the attempt
+fails, Orc closes the record locally and returns `paneClosed: false` and a
+`warning` with the reason. Records without a confirmed block ID and exec records
+are released locally.
 
 Both Codex and Claude load the shared `UserPromptSubmit` worker-event hook.
 Its 70-second timeout covers the 60-second wait for a new pane's confirmed

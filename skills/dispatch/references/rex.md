@@ -116,9 +116,11 @@ outputs and verdicts in that report and accept both before closing.
   `--validated` cannot be combined with `--review`, `--no-review` or `--force`.
   `--review` and `--no-review` are mutually exclusive. Use `--no-review` for
   cleanup of an abandoned, stalled or failed task, or after a non-risky fix
-  round with separate acceptance evidence. Record why in the task log. If Rex restarted
-  or pane creation failed, close and start refuse the stranded record; after checking
-  the pane is gone, add `--force` to mark it closed without touching Rex.
+  round with separate acceptance evidence. Record why in the task log.
+  `--force` skips self-review and closes a TUI pane when Rex verifies ownership.
+  A supplied `--review` still applies. If the Rex close attempt fails, Orc releases
+  the record locally and returns `paneClosed: false` and a `warning` with the reason.
+  `--force` releases exec records and records without a confirmed block ID locally.
 - Prune: `orc pane prune --path <checkout>` closes successful exits and idle/done
   workers with a matching done report and validation evidence across that repository.
   It uses non-force close checks, including the self-review check, and per-task locks;

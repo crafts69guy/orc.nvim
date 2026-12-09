@@ -2521,7 +2521,10 @@ Test.test("workers status JSON shows needs-context and close requires --no-revie
 	local closed = state.run("close")
 	Test.eq({ closed.code, closed.result.status, state.closed }, { 1, "not-reviewed", {} })
 	assert(closed.result.stderr:find("--no-review", 1, true))
-	Test.eq(state.run("close", { "--no-review" }).result.status, "closed")
+	local owned = state.run("close", { "--no-review" })
+	Test.eq({ owned.result.status, owned.result.paneClosed }, { "closed", true })
+	local repeated = state.run("close", { "--no-review" })
+	Test.eq({ repeated.result.status, repeated.result.paneClosed }, { "closed", false })
 	Test.eq(state.closed, { "block:worker" })
 end)
 
@@ -4180,16 +4183,6 @@ Test.test(
 	end
 )
 
-local function rex_calls(state)
-	local count = 0
-	for _, call in ipairs(state.calls) do
-		if call.argv[1] == "rex" then
-			count = count + 1
-		end
-	end
-	return count
-end
-
 Test.test(
 	"workers force close releases records stranded by a Rex restart or failed creation",
 	function()
@@ -4199,12 +4192,24 @@ Test.test(
 		local refused = state.run("close").result.stderr
 		assert(refused:find("orc pane close task --path " .. rt.cwd .. " --force", 1, true))
 		assert(
-			state.start().result.stderr:find("--force to mark it closed without touching Rex", 1, true)
+			state.start().result.stderr:find(
+				"--force to close the owned pane when Rex verifies it, or release the record otherwise",
+				1,
+				true
+			)
 		)
-		local before = rex_calls(state)
+		local before = #state.calls
 		local forced = state.run("close", { "--force" })
 		Test.eq(forced.result.status, "closed")
-		Test.eq(rex_calls(state), before)
+		local rex_commands = {}
+		for _, call in ipairs(util.list_slice(state.calls, before + 1)) do
+			if call.argv[1] ~= "git" then
+				rex_commands[#rex_commands + 1] = call.argv[2]
+			end
+		end
+		Test.eq(rex_commands, { "whoami" })
+		Test.eq(forced.result.paneClosed, false)
+		assert(forced.result.warning:find("Rex server identity changed", 1, true))
 		Test.eq(#state.closed, 0)
 		Test.eq(state.record().state, "closed")
 		state.instance = "instance"
@@ -4224,6 +4229,81 @@ Test.test(
 		assert(state.run("wait", { "--force" }).result.stderr:find("only applies to close", 1, true))
 	end
 )
+
+Test.test("workers force close shuts down the owned TUI pane", function()
+	for _, exited in ipairs({ false, true }) do
+		local _, state = fake()
+		Test.eq(state.start().code, 0)
+		local pane = state.record().blockId
+		if exited then
+			state.noChild, state.exitCode = true, 0
+		end
+		local forced = state.run("close", { "--force" })
+		Test.eq(state.closed, { pane })
+		Test.eq({ forced.code, forced.result.status, forced.result.paneClosed }, { 0, "closed", true })
+		Test.eq(forced.result.warning, nil)
+		Test.eq(state.record().state, "closed")
+
+		Test.eq(state.run("close", { "--force" }).result.paneClosed, false)
+		Test.eq(state.closed, { pane })
+	end
+end)
+
+Test.test("workers force close reports why Rex could not close the pane", function()
+	for _, case in ipairs({
+		{
+			reason = "offline",
+			setup = function(state)
+				state.identityFail = true
+			end,
+		},
+		{
+			reason = "owned block is missing",
+			setup = function(state)
+				state.workerHidden = true
+			end,
+		},
+		{
+			reason = "process changed",
+			setup = function(state)
+				state.pid = 43
+			end,
+		},
+		{
+			reason = "cannot close",
+			setup = function(state)
+				state.closeFail = true
+			end,
+		},
+	}) do
+		local _, state = fake()
+		Test.eq(state.start().code, 0)
+		case.setup(state)
+		local forced = state.run("close", { "--force" })
+		Test.eq({ forced.code, forced.result.status, forced.result.paneClosed }, { 0, "closed", false })
+		assert(forced.result.warning:find(case.reason, 1, true), forced.result.warning)
+		Test.eq(state.closed, {})
+		Test.eq(state.record().state, "closed")
+	end
+end)
+
+Test.test("workers force close falls back if Rex restarts during the process check", function()
+	local rt, state = fake()
+	Test.eq(state.start().code, 0)
+	local exec = rt.exec
+	rt.exec = function(argv, opts)
+		local response = exec(argv, opts)
+		if argv[2] == "block" and argv[8] == "process" then
+			state.instance = "restarted"
+		end
+		return response
+	end
+	local forced = state.run("close", { "--force" })
+	Test.eq({ forced.code, forced.result.status, forced.result.paneClosed }, { 0, "closed", false })
+	assert(forced.result.warning:find("Rex server identity changed", 1, true))
+	Test.eq(state.closed, {})
+	Test.eq(state.record().state, "closed")
+end)
 
 Test.test(
 	"workers plain wait resumes after an auto-resolved permission but keeps native blocks",
@@ -5185,7 +5265,16 @@ Test.test(
 		rt.write(report_path, "Independent review: accepted\n")
 		Test.eq(state.record().reviewed, nil)
 		state.closeFail = true
-		Test.eq(state.run("close", args).code, 1)
+		local failed = state.run("close", args)
+		Test.eq(failed.code, 1)
+		assert(
+			failed.result.stderr:find(
+				"--force to close the owned pane when Rex verifies it, or release the record otherwise",
+				1,
+				true
+			),
+			failed.result.stderr
+		)
 		Test.eq(state.record().reviewed, nil)
 		Test.eq(state.record().reviewPin.runId, pin.runId)
 		state.closeFail = false
@@ -5252,6 +5341,19 @@ Test.test("workers close refuses missing empty and unreadable saved reviews", fu
 	Test.eq({ failed.code, failed.result.status }, { 1, "not-reviewed" })
 	assert(failed.result.stderr:find("git status failed", 1, true))
 	Test.eq(#state.closed, 0)
+end)
+
+Test.test("workers force close still requires a supplied review on fallback", function()
+	local rt, state = review_fixture()
+	rt.write(rt.abspath("implementation.txt"), "reviewable change\n")
+	local args = { "--review", ".scratch/review.md" }
+	Test.eq(state.run("review-begin", args).code, 0)
+	state.identityFail = true
+	local refused = state.run("close", { "--force", "--review", args[2] })
+	Test.eq({ refused.code, refused.result.status }, { 1, "not-reviewed" })
+	assert(refused.result.stderr:find("cannot read review report", 1, true))
+	assert(state.record().state ~= "closed")
+	Test.eq(state.closed, {})
 end)
 
 Test.test("workers reject stale review evidence after the final Rex identity read", function()

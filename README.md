@@ -127,7 +127,7 @@ and quote verification. Orc runs on LuaJIT independently of those helpers.
 | `orc claude --panes`, `orc codex --panes` | Force pane delegation (automatic inside Rex) |
 | `orc claude --no-panes`, `orc codex --no-panes` | Disable automatic pane mode |
 | `orc wt new\|merge\|apply\|remove\|list\|session` | Manage isolated worktrees and serial merges; `apply` stages a task in the current checkout without committing on base; re-running it after a fix round stages only the delta; `new` reuses live task worktrees; a merge whose cleanup fails still reports `merged` with a `warning` |
-| `orc pane close <task> --path <dir> [--force] [--no-review \| --review <file> \| --validated]` | Close a live TUI implementer after review or with current targeted validation. Reviewed closure checks the Git fingerprint and supports verified comment-only deletions in TypeScript and Lua. `--no-review` and `--force` support cleanup and existing workflow exceptions. Closure alone does not mark a task accepted. |
+| `orc pane close <task> --path <dir> [--force] [--no-review \| --review <file> \| --validated]` | Close a live TUI implementer after review or with current targeted validation. Reviewed closure checks the Git fingerprint and supports verified comment-only deletions in TypeScript and Lua. `--no-review` skips self-review. `--force` closes a verified TUI pane or releases its record when the Rex close attempt fails. Closure alone does not mark a task accepted. |
 | `orc pane prune --path <dir>` | Close successful exits or idle/done workers with a matching done report and evidence, skipping unreviewed live TUI implementers; print closed/skipped JSON with reasons |
 | `orc pane start ... [--allow-subdir] [--precheck '<cmd>']` | Require a checkout toplevel by default; check prerequisites before pane creation |
 | `orc pane start ... [--mcp <name,...>]` | Workers start no MCP servers, configured or Codex-plugin, unless allowlisted; a Codex worker refuses to launch if Codex rejects the overrides or would still start one; the orchestrator keeps its own |
@@ -250,8 +250,9 @@ contains another pane, orc keeps Rex's existing placement. Closing from outside
 the worker's tiled window also skips the grid. Parallel tasks use dispatch worktrees.
 An implementer owns its checkout until it closes or exits successfully. For a failed
 worker, run `orc pane close <task> --path <checkout> --no-review` before starting another
-implementer there. If the worker has stopped and its pane is gone, use `--force` to mark its
-record closed.
+implementer there. With `--force`, Orc closes the TUI pane when Rex verifies ownership.
+If that attempt fails, Orc releases the record locally and returns a `warning` with the
+reason. Check `paneClosed` to confirm Rex closed the pane.
 Start requires the checkout's git toplevel; `--allow-subdir` explicitly permits a
 subdirectory. `--here` also supports a checkout in another repository.
 `--precheck '<cmd>'` runs in `--path` using `sh -c` before creation;
