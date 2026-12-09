@@ -31,7 +31,7 @@ included.
 | Tier | Who | Commands |
 |---|---|---|
 | edit | anyone, after each edit | `stylua --check <touched Lua files>`, `git diff --check`; after editing `agents/`, `luajit scripts/gen-agents.lua` |
-| task | workers | `luajit test/run.lua --filter <name>` for each touched module |
+| task | workers | `luajit test/run.lua --filter <name>` for each touched module, then the whole-tree LuaLS check below |
 | gate | orchestrator, once before commit | the `[pre-merge]` script in [`.config/wt.toml`](../.config/wt.toml), through `orc gate` |
 
 The full set of checks, from the repository root:
