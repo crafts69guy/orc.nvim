@@ -3,7 +3,9 @@ local util = require("orc.util")
 local uv = require("luv")
 local M = {}
 local records = require("orc.workers.records")
+local response = require("orc.workers.response")
 local review_delta = require("orc.review_delta")
+local review_evidence = require("orc.workers.review")
 local statuses = { done = true, partial = true, ["needs-context"] = true, blocked = true }
 local TERMINAL_CREATOR = "com.superlogical.terminal"
 local TERMINAL_FLAVOR = TERMINAL_CREATOR .. ".shell"
@@ -270,28 +272,6 @@ local function snapshot(rt, client, record)
 	return record.state ~= "closed" and evidence
 end
 
-local function result(rt, code, value)
-	return { code = code, out = rt.encode(value) .. "\n", err = "", result = value }
-end
-
-local function quote_path(path)
-	return "'" .. path:gsub("[\\']", [['\%0']]) .. "'"
-end
-
-local function worker_target_args(task, path, ...)
-	local args = { "--path", path, ... }
-	if task:sub(1, 1) == "-" then
-		util.list_extend(args, { "--", task })
-	else
-		table.insert(args, 1, task)
-	end
-	return args
-end
-
-local function worker_target_hint(task, path, ...)
-	return table.concat(worker_target_args(task, quote_path(path), ...), " ")
-end
-
 local function legacy_pending_exec(record)
 	return record.transport == "exec"
 		and not record.blockId
@@ -308,8 +288,8 @@ local function hinted(record, fn, ...)
 		local recovery = pending
 				and "; retry the same orc pane start to reconcile the pending launch. If the pane is gone, "
 			or "; "
-		local path = record.path:match("^[-/%w_.]+$") or quote_path(record.path)
-		local target = table.concat(worker_target_args(record.task, path, "--force"), " ")
+		local path = record.path:match("^[-/%w_.]+$") or response.quote_path(record.path)
+		local target = table.concat(response.worker_target_args(record.task, path, "--force"), " ")
 		local close_hint = record.transport == "tui"
 				and record.blockId
 				and " to close the owned pane when Rex verifies it, or release the record otherwise"
@@ -395,293 +375,6 @@ local function validation_eligible(record)
 		and not (record.reviewPin and record.reviewPin.runId == record.runId)
 end
 
-local function git(rt, path, ...)
-	local done = rt.exec({ "git", ... }, { cwd = path, env = { GIT_OPTIONAL_LOCKS = "0" } })
-	assert(done.code == 0, "orc pane: git " .. (...) .. " failed: " .. util.trim(done.stderr))
-	return done.stdout
-end
-
--- shortcut: ignored paths (.orc, .scratch, build output) are not compared; hash them if reviewers write there.
-local function fingerprint(rt, path)
-	local status =
-		git(rt, path, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")
-	local head = git(rt, path, "rev-parse", "HEAD")
-	local combined = git(rt, path, "diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD")
-	local staged =
-		git(rt, path, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--binary", "HEAD")
-	local parts = { head, status, combined, staged }
-	local untracked = { "hash-object", "--" }
-	for _, entry in ipairs(util.split(status, "\0", { trimempty = true })) do
-		if entry:sub(1, 3) == "?? " then
-			untracked[#untracked + 1] = entry:sub(4)
-		end
-	end
-	if #untracked > 2 then
-		local checkout = util.trim(git(rt, path, "rev-parse", "--show-toplevel"))
-		parts[#parts + 1] = git(rt, checkout, unpack(untracked))
-	end
-	return codec.sha256(table.concat(parts, "\0")), codec.sha256(head .. "\0" .. staged), status
-end
-
-local function review_base(rt, record)
-	local branch = util.trim(git(rt, record.path, "branch", "--show-current"))
-	local base = branch:match("^(.+)%-%-" .. util.pesc(record.task) .. "$")
-	if base and util.trim(git(rt, record.path, "rev-list", "--count", base .. "..HEAD")) ~= "0" then
-		return base
-	end
-end
-
-local function review_package(rt, record, checkout, status)
-	local sections = {}
-	local function section(title, ...)
-		sections[#sections + 1] = "=== " .. title .. " ===\n" .. git(rt, checkout, ...)
-	end
-	local range = "HEAD"
-	if status ~= "" then
-		section("git status", "status", "--porcelain=v1", "--untracked-files=all")
-	else
-		local base = assert(
-			review_base(rt, record),
-			"orc pane review-begin: " .. record.path .. " has no uncommitted changes or task commits"
-		)
-		local commits = base .. "..HEAD"
-		section("git log --oneline " .. commits, "log", "--oneline", "--no-color", commits)
-		range = base .. "...HEAD"
-	end
-	section("git diff --stat " .. range, "diff", "--stat", "--no-color", range, "--")
-	section(
-		"git diff " .. range,
-		"diff",
-		"--no-ext-diff",
-		"--no-textconv",
-		"--no-color",
-		"-U10",
-		range,
-		"--"
-	)
-	for _, entry in ipairs(util.split(status, "\0", { trimempty = true })) do
-		if entry:sub(1, 3) == "?? " then
-			local name = entry:sub(4)
-			local done = rt.exec({
-				"git",
-				"diff",
-				"--no-index",
-				"--no-ext-diff",
-				"--no-textconv",
-				"--no-color",
-				"-U10",
-				"--",
-				"/dev/null",
-				name == "-" and "./-" or name,
-			}, { cwd = checkout })
-			assert(
-				done.code == 0 or (done.code == 1 and done.stdout ~= ""),
-				"orc pane review-begin: cannot diff " .. name .. ": " .. util.trim(done.stderr)
-			)
-			sections[#sections + 1] = "=== Untracked " .. codec.encode(name) .. " ===\n" .. done.stdout
-		end
-	end
-	return table.concat(sections, "\n")
-end
-
-local function review_match(rt, path, review)
-	local current, staged = fingerprint(rt, path)
-	if current == review.baseline then
-		return true
-	end
-	if review.tree and review.stagedFingerprint == staged then
-		local accepted, deleted = review_delta.compare(rt, path, review.tree)
-		if accepted and deleted and fingerprint(rt, path) == current then
-			return true, "comments-only"
-		end
-	end
-	return false
-end
-
-local function independent_review_hint(record)
-	return "run no-comments on the current diff, then orc pane review-begin "
-		.. worker_target_hint(record.task, record.path, "--review", "<new-file>", "[--prompt <file>]")
-		.. " to create the package for independent review; read and accept its verdict, then run orc pane close "
-		.. worker_target_hint(record.task, record.path, "--review", "<saved report>")
-end
-
-local function require_new_review_file(file, kind)
-	local _, err, code = uv.fs_lstat(file)
-	assert(
-		code == "ENOENT",
-		"orc pane review-begin: " .. kind .. " must be a new file: " .. (err or file)
-	)
-end
-
-local function require_review_location(rt, checkout, file)
-	local parent = util.fs.dirname(file)
-	local resolved = uv.fs_realpath(parent)
-	while not resolved do
-		parent = util.fs.dirname(parent)
-		resolved = uv.fs_realpath(parent)
-	end
-	local destination = resolved .. file:sub(#parent + 1)
-	if util.fs.relpath(checkout, destination) then
-		local ignored = rt.exec({ "git", "check-ignore", "-q", "--", destination }, { cwd = checkout })
-		assert(
-			ignored.code == 0,
-			"orc pane review-begin: use a path outside the checkout or Git-ignored: " .. file
-		)
-	end
-end
-
-local function check_review_prompt(rt, path)
-	local file = rt.abspath(path)
-	local stat, stat_error = uv.fs_stat(file)
-	local message = "orc pane review-begin: cannot read review prompt " .. file .. ": "
-	assert(stat and stat.type == "file", message .. (stat_error or "expected a regular file"))
-	local text, read_error = rt.read(file)
-	assert(text, message .. tostring(read_error))
-	local phrases = {
-		"do not flag",
-		"don't flag",
-		"at most minor",
-		"the plan chose",
-		"not a defect",
-		"don't treat",
-	}
-	for number, line in ipairs(util.split(text:lower(), "\n", { plain = true })) do
-		for _, phrase in ipairs(phrases) do
-			if line:find(phrase, 1, true) then
-				error(
-					("orc pane review-begin: %s line %d pre-judges findings with %q"):format(
-						file,
-						number,
-						phrase
-					),
-					0
-				)
-			end
-		end
-	end
-end
-
-local function write_review_package(rt, file, contents)
-	rt.mkdir(util.fs.dirname(file))
-	local fd, open_error = uv.fs_open(file, "wx", 384)
-	local message = "orc pane review-begin: cannot write package " .. file .. ": "
-	assert(fd, message .. tostring(open_error))
-	local ok, err = pcall(function()
-		local offset = 0
-		while offset < #contents do
-			local written = assert(uv.fs_write(fd, contents:sub(offset + 1), offset))
-			assert(written > 0, "file write made no progress")
-			offset = offset + written
-		end
-		assert(uv.fs_fsync(fd))
-	end)
-	local closed, close_error = uv.fs_close(fd)
-	if not ok or not closed then
-		rt.remove(file)
-		error(message .. tostring(err or close_error), 0)
-	end
-end
-
-local function review_begin(rt, record, path, prompt)
-	assert(record.state ~= "closed", "orc pane review-begin: worker is closed")
-	assert(path and path ~= "", "orc pane review-begin: --review is required")
-	local file = rt.abspath(path)
-	local package = file .. ".diff"
-	require_new_review_file(file, "report")
-	require_new_review_file(package, "package")
-	if prompt then
-		check_review_prompt(rt, prompt)
-	end
-	local checkout = util.trim(git(rt, record.path, "rev-parse", "--show-toplevel"))
-	checkout = uv.fs_realpath(checkout) or checkout
-	require_review_location(rt, checkout, file)
-	require_review_location(rt, checkout, package)
-	local baseline, staged, status = fingerprint(rt, record.path)
-	local contents = review_package(rt, record, checkout, status)
-	local tree = review_delta.snapshot(rt, record.path)
-	assert(
-		fingerprint(rt, record.path) == baseline,
-		"orc pane review-begin: checkout changed while packaging"
-	)
-	require_new_review_file(file, "report")
-	write_review_package(rt, package, contents)
-	local seconds, microseconds = uv.gettimeofday()
-	record.reviewPin = {
-		runId = record.runId,
-		report = file,
-		baseline = baseline,
-		tree = tree,
-		stagedFingerprint = staged,
-		started = seconds + microseconds / 1000000,
-	}
-	local saved, err = pcall(records.save, rt, record, "review-pin")
-	if not saved then
-		rt.remove(package)
-		error(err, 0)
-	end
-	return result(rt, 0, {
-		status = "review-pinned",
-		task = record.task,
-		runId = record.runId,
-		report = file,
-		package = package,
-	})
-end
-
-local function independent_review(rt, record, path)
-	local pin = record.reviewPin
-	assert(
-		pin and pin.runId == record.runId,
-		"orc pane close: no independent review pinned for the current run"
-	)
-	local file = rt.abspath(path)
-	assert(
-		file == pin.report,
-		"orc pane close: review report differs from the pinned path " .. pin.report
-	)
-	local stat, err = uv.fs_lstat(file)
-	assert(stat, "orc pane close: cannot read review report " .. file .. ": " .. tostring(err))
-	assert(stat.type == "file", "orc pane close: review report must be a regular file")
-	assert(
-		stat.mtime.sec + stat.mtime.nsec / 1000000000 >= pin.started,
-		"orc pane close: review report predates the pin"
-	)
-	local text, read_error = rt.read(file)
-	assert(text, "orc pane close: cannot read review report " .. file .. ": " .. tostring(read_error))
-	assert(text:find("%S"), "orc pane close: review report is empty: " .. file)
-	local matched, delta = review_match(rt, record.path, pin)
-	assert(matched, "orc pane close: checkout changed after review-begin")
-	return {
-		runId = pin.runId,
-		report = pin.report,
-		baseline = pin.baseline,
-		tree = pin.tree,
-		stagedFingerprint = pin.stagedFingerprint,
-	},
-		delta
-end
-
--- Default target: the checkout's uncommitted diff, else its task branch against the base.
-local function review_target(rt, record, values)
-	if values.target then
-		return values.target
-	elseif values.skill == "ponytail-audit" then
-		return "the whole repository"
-	elseif git(rt, record.path, "status", "--porcelain", "--untracked-files=all") ~= "" then
-		return "the uncommitted changes (staged, unstaged and untracked)"
-	end
-	local base = review_base(rt, record)
-	if base then
-		return "the branch diff `git diff " .. base .. "...HEAD`"
-	end
-	error(
-		"orc pane review: "
-			.. record.path
-			.. " has no uncommitted changes or task commits; pass --target <range|paths> or --skill ponytail-audit",
-		0
-	)
-end
-
 local function review_body(rt, record, review)
 	local call = record.kind == "claude" and "Use the Skill tool to run ponytail:" or "Run $"
 	return "Review-only turn: for this run agents/reviewer.md replaces your "
@@ -752,7 +445,7 @@ end
 
 ---@param layout? orc.WorkerLayout
 local function start_result(rt, record, layout)
-	return result(
+	return response.result(
 		rt,
 		0,
 		util.tbl_extend("force", {
@@ -879,7 +572,7 @@ local function start(rt, feature, task, values, file, servers)
 		if exit_code ~= 0 then
 			local lines =
 				util.split((checked.stdout .. checked.stderr):gsub("\n$", ""), "\n", { plain = true })
-			return result(rt, 0, {
+			return response.result(rt, 0, {
 				status = "precheck-failed",
 				exitCode = exit_code,
 				output = table.concat(util.list_slice(lines, math.max(1, #lines - 39)), "\n"),
@@ -938,7 +631,7 @@ local function start(rt, feature, task, values, file, servers)
 			if worker.path == path and M.owns_checkout(worker) then
 				local failed = worker.state == "error"
 				local command = "orc pane close "
-					.. worker_target_hint(worker.task, path, failed and "--no-review" or nil)
+					.. response.worker_target_hint(worker.task, path, failed and "--no-review" or nil)
 				if failed then
 					command = command .. ". If the worker has stopped and its pane is gone, use --force."
 				end
@@ -1037,7 +730,7 @@ local function follow_up(rt, record, values, review)
 		and record.nativeState == "working"
 		and (record.hookState == "working" or record.hookState == "idle")
 	if not record.acknowledged or not (record.inputReady or queue) then
-		return result(
+		return response.result(
 			rt,
 			0,
 			{ status = "not-sent", task = record.task, state = record.state, runId = record.runId }
@@ -1053,7 +746,7 @@ local function follow_up(rt, record, values, review)
 	if review then
 		body = review_body(rt, record, review)
 		-- Baseline after readiness so it is the state the reviewer starts from.
-		review.baseline, review.stagedFingerprint = fingerprint(rt, record.path)
+		review.baseline, review.stagedFingerprint = review_evidence.fingerprint(rt, record.path)
 		review.tree = review_delta.snapshot(rt, record.path)
 	elseif values.file then
 		local file = rt.abspath(values.file)
@@ -1131,7 +824,7 @@ local function follow_up(rt, record, values, review)
 	if review then
 		answer.mode, answer.skill, answer.target = "review", review.skill, review.target
 	end
-	return result(rt, 0, answer)
+	return response.result(rt, 0, answer)
 end
 
 local function review_run(rt, record, values)
@@ -1145,12 +838,10 @@ local function review_run(rt, record, values)
 		review_skills[values.skill],
 		"orc pane review: --skill must be ponytail-review or ponytail-audit"
 	)
-	return follow_up(
-		rt,
-		record,
-		values,
-		{ skill = values.skill, target = review_target(rt, record, values) }
-	)
+	return follow_up(rt, record, values, {
+		skill = values.skill,
+		target = review_evidence.target(rt, record, values.target, values.skill),
+	})
 end
 
 local PAUSE_WAIT_MS = 10000
@@ -1163,7 +854,7 @@ local function pause(rt, record)
 	local client = client_for(rt, record)
 	snapshot(rt, client, record)
 	local function answer(status)
-		return result(
+		return response.result(
 			rt,
 			0,
 			{ status = status, task = record.task, state = record.state, runId = record.runId }
@@ -1300,7 +991,7 @@ local WAIT_FAILED_HINT =
 
 local function wait_for(rt, record, timeout, until_report)
 	if record.state == "closed" then
-		return result(rt, 0, {
+		return response.result(rt, 0, {
 			task = record.task,
 			runId = record.runId,
 			state = "closed",
@@ -1418,11 +1109,11 @@ local function wait_for(rt, record, timeout, until_report)
 					}
 					-- The worker may still be ending its turn; the result carries the next step.
 					local done = evidence and record.reportStatus == "done"
-					local target = worker_target_hint(record.task, record.path)
+					local target = response.worker_target_hint(record.task, record.path)
 					local next_command
 					if record.review then
 						-- Detection, not prevention: the worker keeps its write tools during a review.
-						local fingerprinted, now = pcall(fingerprint, rt, record.path)
+						local fingerprinted, now = pcall(review_evidence.fingerprint, rt, record.path)
 						answer.mode = "review"
 						answer.readOnly = fingerprinted and now == record.review.baseline
 						if not answer.readOnly then
@@ -1447,7 +1138,7 @@ local function wait_for(rt, record, timeout, until_report)
 						answer.next = "after reading the report, inspecting the diff, running checks and no-comments once the worker is idle: orc pane review "
 							.. target
 							.. "; or "
-							.. independent_review_hint(record)
+							.. response.independent_review_hint(record)
 						if validation_eligible(record) then
 							answer.validationEligible = true
 						end
@@ -1458,7 +1149,7 @@ local function wait_for(rt, record, timeout, until_report)
 					if next_command then
 						answer.nextArgv = util.list_extend(
 							{ "orc", "pane", next_command },
-							worker_target_args(record.task, record.path)
+							response.worker_target_args(record.task, record.path)
 						)
 					end
 					if evidence and record.reportStatus == "needs-context" and not answer.violation then
@@ -1471,7 +1162,7 @@ local function wait_for(rt, record, timeout, until_report)
 							answer.next = "include the answers in the brief for a new TUI worker"
 						else
 							answer.next = "send answers to the same worker: orc pane prompt "
-								.. worker_target_hint(record.task, record.path, "--file", "<answer>")
+								.. response.worker_target_hint(record.task, record.path, "--file", "<answer>")
 						end
 					end
 					if record.state == "rate-limited" then
@@ -1493,7 +1184,7 @@ local function wait_for(rt, record, timeout, until_report)
 						evidence = false,
 						transcript = record.transcript,
 						hint = "worker transcript unchanged for 30+ minutes while working; check the pane for a running child process (a long test); if none, close with orc pane close "
-							.. worker_target_hint(record.task, record.path, "--no-review")
+							.. response.worker_target_hint(record.task, record.path, "--no-review")
 							.. ", record why in the task log, then review and validate the diff yourself or restart the same brief",
 					}
 				end
@@ -1552,7 +1243,7 @@ local function wait_for(rt, record, timeout, until_report)
 			}
 		end
 	end
-	return result(rt, 0, answer)
+	return response.result(rt, 0, answer)
 end
 
 local function unreviewed(rt, record)
@@ -1571,7 +1262,7 @@ local function unreviewed(rt, record)
 		}
 	end
 	if last then
-		local matched, delta = review_match(rt, record.path, last)
+		local matched, delta = review_evidence.matches(rt, record.path, last)
 		if matched then
 			record.reviewed = last
 			return nil, delta
@@ -1580,9 +1271,9 @@ local function unreviewed(rt, record)
 	return "orc pane close: "
 		.. (last and "the checkout changed after " .. (last.report and "saved review " .. last.report or "self-review run " .. last.runId) or "no done self-review for this implementer")
 		.. "; run no-comments on the current diff, then orc pane review "
-		.. worker_target_hint(record.task, record.path)
+		.. response.worker_target_hint(record.task, record.path)
 		.. " and wait for it, then close; or "
-		.. independent_review_hint(record)
+		.. response.independent_review_hint(record)
 		.. "; pass --no-review only for an abandoned, stalled or failed task, an unavailable review skill, or a non-risky fix round the orchestrator verified (record why in the task log)"
 end
 
@@ -1678,7 +1369,8 @@ local function validate(rt, record, check)
 		validation_ready(rt, record),
 		"orc pane validate: requires an acknowledged done report and an idle owned worker"
 	)
-	local run, revision, baseline = record.runId, record.eventRevision, fingerprint(rt, record.path)
+	local run, revision, baseline =
+		record.runId, record.eventRevision, review_evidence.fingerprint(rt, record.path)
 	local checked = rt.exec({ "sh", "-c", check }, { cwd = record.path })
 	local output =
 		util.split((checked.stdout .. checked.stderr):gsub("\n$", ""), "\n", { plain = true })
@@ -1690,19 +1382,19 @@ local function validate(rt, record, check)
 		output = table.concat(util.list_slice(output, math.max(1, #output - 39)), "\n"),
 	}
 	if checked.code ~= 0 or checked.signal ~= 0 then
-		return result(rt, 1, answer)
+		return response.result(rt, 1, answer)
 	end
 	assert(
 		validation_ready(rt, record)
 			and record.runId == run
 			and record.eventRevision == revision
-			and fingerprint(rt, record.path) == baseline,
+			and review_evidence.fingerprint(rt, record.path) == baseline,
 		"orc pane validate: worker or checkout changed during check"
 	)
 	record.validation = { runId = run, baseline = baseline, eventRevision = revision }
 	records.save(rt, record, "validation")
 	answer.status = "validated"
-	return result(rt, 0, answer)
+	return response.result(rt, 0, answer)
 end
 
 local function validation_state_matches(rt, record)
@@ -1732,16 +1424,16 @@ local function close(rt, record, force, no_review, review, validated)
 					and validation_ready(rt, record)
 					and proof.runId == record.runId
 					and proof.eventRevision == record.eventRevision
-					and fingerprint(rt, record.path) == proof.baseline
+					and review_evidence.fingerprint(rt, record.path) == proof.baseline
 					and validation_state_matches(rt, record)
 				)
 			then
 				return "orc pane close: no current validation for this worker; inspect the diff and rerun pane validate or review it"
 			end
 		elseif review then
-			local checked, value, delta = pcall(independent_review, rt, record, review)
+			local checked, value, delta = pcall(review_evidence.independent, rt, record, review)
 			if not checked then
-				return tostring(value) .. "; " .. independent_review_hint(record)
+				return tostring(value) .. "; " .. response.independent_review_hint(record)
 			end
 			accepted, review_delta_kind = value, delta
 		elseif not (skip_self_review or no_review) and reviewable(record) then
@@ -1779,7 +1471,7 @@ local function close(rt, record, force, no_review, review, validated)
 		pane_closed = not refusal
 	end
 	if refusal then
-		return result(
+		return response.result(
 			rt,
 			1,
 			{ status = "not-reviewed", task = record.task, runId = record.runId, stderr = refusal }
@@ -1796,7 +1488,7 @@ local function close(rt, record, force, no_review, review, validated)
 		pcall(rt.remove, (file:gsub("%.json$", "")) .. ".mcp.json")
 	end
 	local outcome = layout and (layout.outcome or tile(rt, layout.client, record, nil, layout.window))
-	return result(
+	return response.result(
 		rt,
 		0,
 		util.tbl_extend("force", {
@@ -1935,7 +1627,7 @@ local function prune(rt, path)
 			end
 		end
 	end
-	return result(rt, 0, { status = "pruned", closed = closed, skipped = skipped })
+	return response.result(rt, 0, { status = "pruned", closed = closed, skipped = skipped })
 end
 
 ---Manage workers, targeted validation, and independent reviews with machine-readable output.
@@ -1943,7 +1635,7 @@ end
 ---@param argv string[]
 ---@return table result Exit code, JSON stdout and diagnostics.
 function M.run(rt, argv)
-	local ok, response = xpcall(function()
+	local ok, value = xpcall(function()
 		local command = argv[1]
 		local values, pos = require("orc.args").parse(util.list_slice(argv, 2), {
 			path = "string",
@@ -2088,11 +1780,15 @@ function M.run(rt, argv)
 			elseif command == "review" then
 				return review_run(rt, record, values)
 			elseif command == "review-begin" then
+				local review_path = values.review
+				local prompt = values.prompt
 				assert(
-					util.tbl_count(values) == (values.prompt and 3 or 2) and values.review,
+					util.tbl_count(values) == (prompt and 3 or 2)
+						and type(review_path) == "string"
+						and (prompt == nil or type(prompt) == "string"),
 					"usage: orc pane review-begin <task> --path <dir> --review <new-file> [--prompt <file>]"
 				)
-				return review_begin(rt, record, values.review, values.prompt)
+				return review_evidence.begin(rt, record, review_path, prompt)
 			elseif command == "pause" then
 				return pause(rt, record)
 			elseif command == "validate" then
@@ -2106,13 +1802,13 @@ function M.run(rt, argv)
 		return tostring(err)
 	end)
 	if not ok then
-		local answer = { status = "error", stderr = response }
+		local answer = { status = "error", stderr = value }
 		if argv[1] == "wait" then
 			answer.state, answer.hint = "wait-failed", WAIT_FAILED_HINT
 		end
-		return result(rt, 1, answer)
+		return response.result(rt, 1, answer)
 	end
-	return response
+	return value
 end
 
 return M
