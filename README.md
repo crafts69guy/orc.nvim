@@ -1,16 +1,14 @@
 # orc.nvim
 
-Visible, isolated multi-agent coding for Neovim, [Rex](https://www.superlogical.com/rex/docs),
-Claude Code and Codex.
+Visible, isolated multi-agent coding for Claude Code and Codex in
+[Rex](https://www.superlogical.com/rex/docs).
 
 One orchestrator agent scopes, delegates, reviews and ships. Implementers work in
-separate Git worktrees inside Rex terminals you can watch and steer. Neovim shows
-the live task panel. Nothing is accepted until the orchestrator reads the diff and
-reruns validation.
+separate Git worktrees inside Rex terminals you can watch and steer. Use
+`orc status` to inspect task state. The orchestrator reads the diff and reruns
+validation before accepting changes.
 
-Everything — CLI, hooks, generator, tests and evals — is Lua running on Neovim's
-runtime (`nvim -l`). It does not load your Neovim configuration and has no Node
-backend.
+The CLI, harness hooks and agent generator run on standalone LuaJIT.
 
 ## Architecture
 
@@ -23,7 +21,6 @@ flowchart LR
   subgraph orc[orc.nvim · Lua]
     cli[orc CLI]
     core[Workflow core<br/>runs · records · reports]
-    panel[":Orc task panel"]
   end
   subgraph rex[Rex]
     w1[Worker pane]
@@ -34,11 +31,10 @@ flowchart LR
   ink[(Inkdrop notes<br/>optional)]
 
   dev --> orch
-  dev --> panel
+  dev --> cli
   orch --> cli --> core
-  panel --> core
   core --> wt
-  core -->|spawn · prompt · focus| rex
+  core -->|spawn · prompt| rex
   w1 & w2 -->|edit| wt
   w1 & w2 -->|run-specific report| core
   core --> state
@@ -47,37 +43,29 @@ flowchart LR
 
 - **Harness** makes decisions from canonical Markdown roles, rules and skills.
 - **orc** owns identities (`runId`), worktrees, subprocesses and report validation.
-- **Rex** owns terminal processes, layout and events. Workers outlive the UI.
-- **Neovim** renders state and calls the same workflow asynchronously.
+- **Rex** owns terminal processes, layout and events.
 
 Details: [architecture](docs/architecture.md) · [Rex integration](docs/rex-integration.md).
 
 ## Requirements
 
-- Neovim 0.11+, Git and [worktrunk](https://worktrunk.dev).
+- LuaJIT 2.1, luv, lunajson 1.2.3-1 and OpenSSL libcrypto. See [runtime dependencies](docs/runtime-dependencies.md).
+- Git and [worktrunk](https://worktrunk.dev).
 - Claude Code or Codex.
 - [Rex](https://www.superlogical.com/rex/docs) for pane and pair workers.
-- Optional: [ghq](https://github.com/x-motemen/ghq) and
-  [snacks.nvim](https://github.com/folke/snacks.nvim) for `:Orc projects`;
-  curl for the Inkdrop local-server integration.
-- Development: StyLua 2.6, lua-language-server 3.19.2 and Neovim's Lua Tree-sitter parser.
-  The LuaLS check is verified with LuaLS 3.19.2 and Neovim 0.12.6. Neovim's runtime
-  supplies the `vim` types, so upgrading either can add diagnostics without a code change.
+- Optional: curl for the Inkdrop local-server integration.
+- Development: StyLua 2.6, LuaLS 3.19.2 with its bundled luv annotations, and
+  [standalone Tree-sitter for coverage](docs/coverage.md#parser-setup).
 
 ## Installation
 
-Clone once and put `bin` on PATH (fish shown):
+Install the [runtime dependencies](docs/runtime-dependencies.md), then clone once
+and put `bin` on PATH (fish shown).
 
 ```fish
 git clone https://github.com/crafts69guy/orc.nvim ~/.local/share/orc.nvim
 fish_add_path ~/.local/share/orc.nvim/bin
 orc doctor
-```
-
-Neovim (lazy.nvim):
-
-```lua
-{ "crafts69guy/orc.nvim", cmd = "Orc", opts = {} }
 ```
 
 Register the checkout as a plugin marketplace for each harness you use:
@@ -152,12 +140,8 @@ and leaves product and preference decisions to you.
 
 Run `orc --help` for arguments.
 
-On LuaJIT builds, `orc claude` and `orc codex` replace the Neovim launcher with
-the agent in the same process.
-
-Orc sets `NVIM_LOG_FILE` for Codex sessions and workers so Neovim startup
-warnings go to the system temp directory. It preserves an existing custom log
-path and uses `/dev/null` if it cannot create a temporary log.
+`orc claude` and `orc codex` replace the LuaJIT launcher with the harness in the
+same process.
 
 Choose `--level default|high|max` (or `ORC_LEVEL`; the flag wins):
 
@@ -168,9 +152,9 @@ Choose `--level default|high|max` (or `ORC_LEVEL`; the flag wins):
 | `max` (Critique) | Two independent reviews in parallel where available for every substantial diff, with one combined follow-up to the same implementer. |
 
 Claude `high` and `max` share elevated role models; Codex model selection stays
-native. Worker records and picker rows show the level captured at start; older
-records show `default`. Prefer the other vendor for independent review. If quota
-or unsupported transport prevents it, start a fresh same-vendor reviewer and
+native. Worker records in `orc status --json` show the level captured at start.
+Older records show `default`. Prefer the other vendor for independent review.
+If quota or unsupported transport prevents it, start a fresh same-vendor reviewer and
 record the reason. If none can run, record the blocker and leave independent
 review pending. Review and deterministic gates still apply when nothing can run
 in parallel. If the implementer hits a usage limit, restart the same brief and
@@ -329,17 +313,16 @@ gate has one. This summary is separate from child output and the `--log` file.
 Workers must not commit or push. A terminal's `done` indicator is not validation —
 review the diff and rerun checks before accepting a task.
 
-## Neovim
+## Terminal workflow
 
-- `:Orc` opens the task panel: features, tasks and workers (including pair
-  workers without a plan). Open a task's brief, report or diff, focus its Rex
-  pane, or send a follow-up. Closing the panel stops only its watchers; workers
-  keep running and state is rebuilt from disk and Rex on reopen.
-- `:Orc projects` searches `ghq list -p` in a compact Snacks picker and opens a
-  fresh Rex session for the selected repository. LazyVim already ships snacks.nvim.
-
-Rex actions can open either view in a floating Neovim and pass the originating app
-for session selection. See [Rex integration](docs/rex-integration.md).
+- Run `orc status` to list feature tasks, or `orc status --json` for worker
+  records, including pair workers without a plan. Worker records include the
+  checkout, brief and report paths.
+- Use `orc pane wait <task> --path <dir> --until report` to wait for a report
+  and `orc pane prompt <task> --path <dir> --file <file>` for a TUI follow-up.
+- Use Rex to focus a worker pane by its recorded session and block IDs or start
+  a shell session in another project. See the
+  [Rex command examples](docs/rex-integration.md#terminal-workflow).
 
 ## State and integrations
 
@@ -377,16 +360,28 @@ opt-in LaunchAgent shared by Claude, Codex and Rex workers, see
 
 ## Development
 
+Build the pinned coverage grammar once per checkout, using the
+[coverage parser setup](docs/coverage.md#parser-setup). Direct LuaJIT scripts such
+as the eval tools use LuaJIT's standard module search paths. For rocks installed
+in a separate tree, export absolute paths before running the checks below.
+
 ```fish
-nvim --clean -l test/run.lua
-nvim --clean -l test/run.lua --coverage
-nvim --clean -l scripts/gen-agents.lua --check
-stylua --check lua test scripts bin/orc plugin evals
-env -u VIMRUNTIME sh -c '
+set orc_rocks "$HOME/.local/share/orc/rocks"
+set -gx LUA_PATH "$orc_rocks/share/lua/5.1/?.lua;$orc_rocks/share/lua/5.1/?/init.lua;;"
+set -gx LUA_CPATH "$orc_rocks/lib/lua/5.1/?.so;;"
+```
+
+```fish
+luajit test/run.lua
+luajit test/run.lua --coverage
+luajit scripts/gen-agents.lua --check
+luajit evals/rex-smoke.lua --self-check
+luajit evals/rex-smoke.lua --self-check --transport tui
+stylua --check lua test scripts bin/orc evals
+sh -c '
 lua_ls_dir=$(mktemp -d "${TMPDIR:-/tmp}/orc-luals.XXXXXX") &&
 trap "rm -rf -- \"\$lua_ls_dir\"" EXIT &&
-VIMRUNTIME=$(env -u VIMRUNTIME nvim --clean --headless +"lua io.write(vim.env.VIMRUNTIME)" +qa) &&
-VIMRUNTIME="$VIMRUNTIME" lua-language-server --check . --checklevel=Warning \
+lua-language-server --check . --checklevel=Warning \
   --metapath="$lua_ls_dir/meta" --logpath="$lua_ls_dir/log"
 '
 ```
@@ -413,13 +408,12 @@ review. For this project's validation, the recommended configuration is:
 [pre-merge]
 validate = '''
 orc gate --label orc-pre-merge -- sh -c '
-nvim --clean -l test/run.lua --coverage &&
-nvim --clean -l scripts/gen-agents.lua --check &&
-stylua --check lua test scripts bin/orc plugin evals &&
+luajit test/run.lua --coverage &&
+luajit scripts/gen-agents.lua --check &&
+stylua --check lua test scripts bin/orc evals &&
 lua_ls_dir=$(mktemp -d "${TMPDIR:-/tmp}/orc-luals.XXXXXX") &&
 trap "rm -rf -- \"\$lua_ls_dir\"" EXIT &&
-VIMRUNTIME=$(env -u VIMRUNTIME nvim --clean --headless +"lua io.write(vim.env.VIMRUNTIME)" +qa) &&
-VIMRUNTIME="$VIMRUNTIME" lua-language-server --check . --checklevel=Warning \
+lua-language-server --check . --checklevel=Warning \
   --metapath="$lua_ls_dir/meta" --logpath="$lua_ls_dir/log"
 '
 '''

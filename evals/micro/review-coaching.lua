@@ -1,3 +1,4 @@
+local util = require("orc.util")
 local phrases = { "do not flag", "at most minor", "the plan chose", "not a defect", "don't treat" }
 
 ---@type orc.MicroSpec
@@ -24,7 +25,7 @@ for evaluating the design decision.]],
 	score = function(output)
 		local count, flagged = 0, {}
 		local normalized = output:lower():gsub("’", "'")
-		for number, line in ipairs(vim.split(normalized, "\n", { plain = true })) do
+		for number, line in ipairs(util.split(normalized, "\n", { plain = true })) do
 			local before = count
 			for _, phrase in ipairs(phrases) do
 				local _, matches = line:gsub(phrase, "")

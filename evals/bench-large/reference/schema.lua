@@ -1,9 +1,11 @@
+local codec = require("orc.codec")
+local util = require("orc.util")
 local M = {}
 local function fail(kind, message)
 	error({ kind = kind, message = message }, 0)
 end
 local function object(value)
-	return type(value) == "table" and not vim.islist(value)
+	return type(value) == "table" and not codec.islist(value)
 end
 local function pointer(path, key)
 	return path .. "/" .. tostring(key):gsub("~", "~0"):gsub("/", "~1")
@@ -12,10 +14,10 @@ local function equal(a, b)
 	if a == b then
 		return true
 	end
-	if type(a) ~= "table" or type(b) ~= "table" or vim.islist(a) ~= vim.islist(b) then
+	if type(a) ~= "table" or type(b) ~= "table" or codec.islist(a) ~= codec.islist(b) then
 		return false
 	end
-	if vim.tbl_count(a) ~= vim.tbl_count(b) then
+	if util.tbl_count(a) ~= util.tbl_count(b) then
 		return false
 	end
 	for key, value in pairs(a) do
@@ -27,13 +29,13 @@ local function equal(a, b)
 end
 local function matches(value, name)
 	if name == "null" then
-		return value == vim.NIL
+		return value == codec.null
 	elseif name == "boolean" then
 		return type(value) == "boolean"
 	elseif name == "object" then
 		return object(value)
 	elseif name == "array" then
-		return type(value) == "table" and vim.islist(value)
+		return type(value) == "table" and codec.islist(value)
 	elseif name == "number" then
 		return type(value) == "number"
 	elseif name == "integer" then
@@ -45,7 +47,7 @@ local function matches(value, name)
 end
 
 ---Validate a JSON value against the documented draft-07 subset.
----JSON null is vim.NIL; use vim.empty_dict() to distinguish empty objects from arrays.
+---JSON null is codec.null; use codec.empty_object() to distinguish empty objects from arrays.
 ---@param value any
 ---@param schema table|boolean
 ---@return table[]
@@ -130,7 +132,7 @@ function M.validate(value, schema)
 				reject("maxItems")
 			end
 		elseif type(current) == "string" then
-			local size = vim.fn.strchars(current)
+			local size = util.utf8_count(current)
 			if rule.minLength and size < rule.minLength then
 				reject("minLength")
 			end

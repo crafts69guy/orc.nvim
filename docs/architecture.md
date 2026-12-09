@@ -4,10 +4,9 @@
 
 ```mermaid
 flowchart TD
-  user[Developer] --> nvim[Neovim task panel]
+  user[Developer] --> cli[orc CLI]
   user --> agent[Claude or Codex orchestrator]
-  nvim --> core[Shared Lua workflow]
-  agent --> cli[orc CLI]
+  agent --> cli
   cli --> core
   core --> git[Git and worktrunk]
   core --> rex[Rex adapter]
@@ -19,18 +18,18 @@ flowchart TD
 
 The harness makes decisions using canonical Markdown roles, rules and skills.
 The Lua workflow manages identities, files, subprocesses and reports. Rex owns
-terminal processes, layout and events. Neovim renders state and invokes the same
-workflow commands asynchronously. This is not an independent LLM agent loop.
+terminal processes, layout and events.
 Execution levels select Single (`default`), Cascade (`high`) or Critique (`max`)
-in the injected context, with the launch level stored on worker records and shown
-in picker rows; Claude `high`/`max` share model routing while Codex selection stays native.
+in the injected context. Worker records store the launch level. Claude
+`high`/`max` share model routing while Codex uses native model selection.
 
 ## Runtime
 
-Neovim's Lua 5.1 environment supplies JSON, filesystem and libuv process support.
-The executable resolves its own real path, so a symlinked CLI can find its modules
-without changing the caller's working directory. Hooks run without user plugins,
-write machine-readable stdout and send diagnostics to stderr.
+The LuaJIT runtime uses `luv` for filesystem and process support, `orc.util`
+for paths, and `orc.codec` for JSON. The CLI and generator resolve their own real
+paths and load Orc modules from that checkout or plugin cache. Their startup
+uses LuaJIT's `-E` flag and removes relative module search entries. Hooks write
+machine-readable stdout and send diagnostics to stderr. See [runtime dependencies](runtime-dependencies.md).
 
 The `UserPromptSubmit` context hook checks only a 512 KiB transcript tail for the
 latest main-thread input usage (Claude usage plus cache tokens, or Codex rollout
@@ -41,6 +40,32 @@ user warning and orchestration context at `ORC_CONTEXT_WARN` (default 200000);
 Captured commands receive an argv list. Interactive harnesses inherit file
 descriptors 0/1/2 and propagate exit/signal status. No shell is used to concatenate
 user input into commands. Business modules accept a runtime adapter for tests.
+
+Each runtime owns one `orc.process.new(defaults)` driver. The driver reads
+the current `cwd` and `env` fields at each launch, including after either
+field is reassigned. Command options can override cwd and environment values.
+Numeric values become strings and `false` removes a variable. On macOS and
+Linux, stdin is streamed with `MSG_NOSIGNAL` on the owned socket, preserving
+the launcher's SIGPIPE disposition. Call `sleep` to
+dispatch async and streaming callbacks outside libuv. A callback can run
+synchronous commands or call `sleep` to pump libuv. Queued callbacks run after
+the current callback returns. Normal completion follows child exit and output
+drainage. On timeout or stop, the driver sends SIGTERM, escalates to SIGKILL
+after 250 ms, and allows another 250 ms for pipes held by descendants.
+Interactive launches inherit terminal descriptors, and `replace` uses
+`execve` to keep the launcher PID. Failure to enter the launch directory
+returns status 1. A missing executable returns 127. When execution fails after
+entering the launch directory, `replace` attempts to restore the caller's
+directory and reports the original execution error. If that directory is
+unavailable, the caller remains in the launch directory.
+
+If SIGKILL fails for a reason other than ESRCH, the driver closes its I/O and
+reports `stop_error` and a diagnostic in `stderr` with code 1 and signal 0.
+The exit watcher remains active, and a stream or async handle's `running()`
+stays true until that watcher observes exit. The gate keeps pumping libuv and
+holds the lock until the child exits. A closed output pipe uses the same cleanup
+path as other write failures. The Exec worker stops Codex when pane output fails
+and waits for the child before marking the run finished.
 
 Every Codex launch uses `--no-daemon` so hooks and model shell commands inherit
 the launch's `ORC_*` and Rex identity variables. The shared app-server daemon can
@@ -57,8 +82,10 @@ The runner tees stdout bytes to `<checkout>/.orc/runs/<runId>.jsonl`, emits shor
 event summaries, and reports root `app=orc` working/done/error states using
 [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status).
 Thread identity, last-turn usage, exit status and rate-limit detection use the
-same atomic state lock and run-ID checks as hooks and snapshots. Terminal
-metadata survives concurrent hook updates; a closed record stays closed.
+same atomic state lock and run-ID checks as hooks and snapshots. The runner
+saves completion once after attempting the final pane status write. If the
+write fails after a successful child exit, the completion records a failure.
+Terminal metadata survives concurrent hook updates. A closed record stays closed.
 An exec usage/rate limit takes precedence over native status and `pane wait`
 returns `rate-limited` with an alternate-provider restart hint. Exec does not
 send stdin or answer approvals. `pane prompt` rejects exec workers; resume with
@@ -78,8 +105,8 @@ The record's block ID, not its label, identifies a terminal the workflow may clo
 If a create response is lost, Orc uses a run-specific label to locate candidates
 and verifies the Rex server, terminal and worker process before saving the block
 ID. Retrying an unresolved launch checks the same run for its pane.
-After reconnect, events trigger a fresh snapshot rather than assuming missed events
-can be replayed.
+`pane wait` waits for its Rex event process to exit before reconnecting or
+returning. Reconnecting triggers a fresh snapshot even if the new stream is quiet.
 
 Process state, self-reported program state and reviewed task outcome are separate.
 Unknown delivery stays unconfirmed until the receiving harness acknowledges it;
@@ -108,7 +135,8 @@ the route, and a validated close includes `validation: "validated"`.
 
 `pane start` guards the checkout's own git toplevel (`--allow-subdir` is explicit),
 including `--here` starts in another repository. `--precheck` runs via `sh -c`
-before pane or record creation; failure includes its exit code and last 40 output lines.
+before pane or record creation. Failure includes its exit code and last 40
+output lines. A signal exit reports 128 plus the signal number.
 Queued TUI prompts retain process/owner and hook revision checks, submit using
 Codex Tab or Claude Enter, and await the next run's UserPromptSubmit acknowledgment.
 Runs on one worker record form a single compare-and-swap chain, so `pane wait`
@@ -199,18 +227,10 @@ and non-loopback hosts, and never expose credentials through argv or logs.
 Revision conflicts retry once from a fresh GET, preserving edits outside the managed
 block.
 
-## Rex configuration and project views
+## Rex configuration
 
-Rex configuration remains the user's adapter for keybindings, popup placement
-and originating client context. It launches public orc Neovim entrypoints rather
-than importing Neovim modules into the server's Lua host. The project picker owns
-its create/select/retry flow; the shared Rex adapter owns transport and server
-identity. snacks.nvim is required only by project search.
-
-Task focus selects recorded session/block IDs and the originating app when known.
-View shutdown never controls worker/session or Inkdrop service lifetimes. Existing
-worker ownership and permission checks remain separate from UI selection.
-See [Rex integration](rex-integration.md).
+Rex keybindings can invoke the Orc CLI to inspect worktrees and workers. Orc uses
+recorded session and block IDs to find worker terminals. See [Rex integration](rex-integration.md).
 
 ## Shared Inkdrop MCP
 

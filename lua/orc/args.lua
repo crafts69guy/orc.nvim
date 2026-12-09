@@ -1,3 +1,4 @@
+local util = require("orc.util")
 local M = {}
 
 ---Parse strict long options. The separator `--` makes remaining arguments positional.
@@ -56,9 +57,9 @@ function M.command(argv, spec)
 		end
 	end
 	assert(separator and separator < #argv, "orc gate: supply -- <cmd...>")
-	local flags, positions = M.parse(vim.list_slice(argv, 1, separator - 1), spec)
+	local flags, positions = M.parse(util.list_slice(argv, 1, separator - 1), spec)
 	assert(#positions == 0, "orc gate: unexpected positional argument before --")
-	return flags, vim.list_slice(argv, separator + 1)
+	return flags, util.list_slice(argv, separator + 1)
 end
 
 return M

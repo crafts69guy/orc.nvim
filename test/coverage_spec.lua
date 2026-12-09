@@ -1,4 +1,5 @@
 local coverage = require("test.support.coverage")
+local runtime = require("orc.runtime")
 
 local function execute(source, exercise)
 	local instrumented, manifest = coverage.instrument(source, "corpus.lua")
@@ -92,7 +93,10 @@ end]],
 end)
 
 Test.test("coverage nonempty constant for loops naturally cover both native outcomes", function()
-	local report = execute("for i=1,2 do local x=i end; for k,v in ipairs({1,2}) do local x=v end")
+	local source = "for i=1,2 do local x=i end; for k,v in ipairs({1,2}) do local x=v end"
+	local instrumented = coverage.instrument(source, "corpus.lua")
+	assert(not instrumented:find(";%s*;"), instrumented)
+	local report = execute(source)
 	Test.eq(report.branches.total, 4)
 	Test.eq(report.branches.hit, 4)
 end)
@@ -225,13 +229,13 @@ end]],
 end)
 
 Test.test("coverage empty function shebang and comments remain valid", function()
-	local report = execute("#!/usr/bin/env -S nvim -l\n-- comment\nreturn function() end", function(f)
+	local report = execute("#!/usr/bin/env -S luajit\n-- comment\nreturn function() end", function(f)
 		Test.eq(f(), nil)
 	end)
 	Test.eq(report.lines.total, 1)
 	Test.eq(report.functions.total, 1)
 	Test.eq(report.functions.percent, 100)
-	local source, manifest = coverage.instrument("#!/usr/bin/env -S nvim -l", "empty-script")
+	local source, manifest = coverage.instrument("#!/usr/bin/env luajit", "empty-script")
 	local collector = coverage.collector({ manifest })
 	collector.activate()
 	assert(loadstring(source:gsub("^#![^\n]*", "")))()
@@ -292,17 +296,50 @@ Test.test(
 	end
 )
 
+Test.test("coverage rejects each deficient metric independently at the 90 percent floor", function()
+	local manifest = { path = "threshold.lua", lines = {}, branches = {}, functions = {} }
+	for id = 1, 10 do
+		manifest.lines[id] = true
+		manifest.functions[id] = { line = id, kind = "function" }
+		if id <= 5 then
+			manifest.branches[id] = { line = id, kind = "if_statement" }
+		end
+	end
+	for _, missing in ipairs({ "lines", "branches", "functions" }) do
+		local collector = coverage.collector({ manifest })
+		for id = 1, 9 do
+			if missing ~= "lines" or id < 9 then
+				collector.line(manifest.path, id)
+			end
+			if missing ~= "functions" or id < 9 then
+				collector.enter(manifest.path, id)
+			end
+		end
+		for id = 1, 4 do
+			collector.branch(manifest.path, id, true)
+			collector.branch(manifest.path, id, false)
+		end
+		if missing ~= "branches" then
+			collector.branch(manifest.path, 5, true)
+		end
+		local passed, reason = collector.check(90)
+		Test.eq(passed, false)
+		Test.eq(reason, missing .. " 80.00% < 90.00% (8/10)")
+	end
+end)
+
 Test.test("coverage start inventories unloaded modules and restores package loaders", function()
 	local root = Test.temp()
-	vim.fn.mkdir(root .. "/lua/survey", "p")
-	vim.fn.mkdir(root .. "/scripts", "p")
-	vim.fn.mkdir(root .. "/bin", "p")
-	vim.fn.mkdir(root .. "/test", "p")
-	vim.fn.writefile({ "return function() return 5 end" }, root .. "/lua/survey/init.lua")
-	vim.fn.writefile({ "return function() return 8 end" }, root .. "/lua/survey/unused.lua")
-	vim.fn.writefile({ "return 3" }, root .. "/scripts/build.lua")
-	vim.fn.writefile({ "#!/usr/bin/env -S nvim -l", "return 2" }, root .. "/bin/orc")
-	vim.fn.writefile({ "this is test infrastructure" }, root .. "/test/excluded.lua")
+	local rt = runtime.new()
+	rt.mkdir(root .. "/lua/survey")
+	rt.mkdir(root .. "/scripts")
+	rt.mkdir(root .. "/bin")
+	rt.mkdir(root .. "/test")
+	rt.write(root .. "/lua/survey/init.lua", "return function() return 5 end\n")
+	rt.write(root .. "/lua/survey/unused.lua", "return function() return 8 end\n")
+	rt.write(root .. "/scripts/build.lua", "return 3\n")
+	rt.write(root .. "/bin/orc", "#!/usr/bin/env luajit\nreturn 2\n")
+	rt.write(root .. "/test/excluded.lua", "this is test infrastructure\n")
 	local old_path, old_loadfile, old_dofile, old_loader =
 		package.path, loadfile, dofile, package.loaders[2]
 	local old_module = { previous = true }

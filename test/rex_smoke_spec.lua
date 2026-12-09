@@ -1,18 +1,24 @@
 local cli = require("orc.cli")
+local codec = require("orc.codec")
 local runtime = require("orc.runtime")
+local util = require("orc.util")
+local uv = require("luv")
 local root = runtime.new().root
-local script = vim.fs.joinpath(root, "evals", "rex-smoke.lua")
+local script = util.fs.joinpath(root, "evals", "rex-smoke.lua")
 
 local function smoke(args, rt, globals)
-	local argv = vim.list_extend({ [0] = script }, args)
-	local env =
-		vim.tbl_extend("force", { arg = argv, package = { path = package.path } }, globals or {})
+	local argv = util.list_extend({ [0] = script }, args)
+	local env = util.tbl_extend(
+		"force",
+		{ arg = argv, package = { path = package.path, cpath = package.cpath } },
+		globals or {}
+	)
 	return setfenv(assert(loadfile(script)), setmetatable(env, { __index = _G }))(rt)
 end
 
 local function change_record(rt, file, fields)
 	local record = rt.decode((assert(rt.read(file))))
-	rt.write(file, rt.encode(vim.tbl_extend("force", record, fields)))
+	rt.write(file, rt.encode(util.tbl_extend("force", record, fields)))
 end
 
 local function intercept_cli(reply)
@@ -62,7 +68,7 @@ Test.test("Rex smoke rejects invalid arguments and requires a local anchor", fun
 end)
 
 Test.test("Rex smoke fake Codex emits NDJSON and writes a matching report via hooks", function()
-	local path = assert(vim.uv.fs_realpath(Test.temp()))
+	local path = assert(uv.fs_realpath(Test.temp()))
 	local rt = runtime.new({
 		env = {
 			ORC = "1",
@@ -73,8 +79,7 @@ Test.test("Rex smoke fake Codex emits NDJSON and writes a matching report via ho
 	})
 	local repo, checkout = rt.path(path, "repo"), rt.path(path, "worktree")
 	local task, run_id = "fake", "fake-run"
-	local worker =
-		rt.path(repo, ".orc", "workers", vim.fn.sha256(checkout .. "\0" .. task) .. ".json")
+	local worker = rt.path(repo, ".orc", "workers", codec.sha256(checkout .. "\0" .. task) .. ".json")
 	local report = rt.path(checkout, "report.md")
 	rt.env.ORC_WORKER_FILE = worker
 	rt.write(
@@ -121,7 +126,7 @@ Test.test("Rex smoke fake Codex emits NDJSON and writes a matching report via ho
 		},
 	}) do
 		Test.raises("assertion failed", function()
-			smoke(vim.list_extend({ "--fake-codex" }, args), rt, globals)
+			smoke(util.list_extend({ "--fake-codex" }, args), rt, globals)
 		end)
 	end
 	local args = { "--fake-codex", "--no-daemon", "exec", "--json", "[orc-run:wrong] work" }
@@ -141,8 +146,10 @@ Test.test("Rex smoke fake Codex emits NDJSON and writes a matching report via ho
 	assert(assert(rt.read(report)):find("Run: " .. run_id, 1, true))
 end)
 
+local stripped_search_paths = { env = { LUA_PATH = "", LUA_CPATH = "" } }
+
 Test.test("Rex smoke self-check exercises the real worker runner offline", function()
-	smoke({ "--self-check" }, runtime.new(), {
+	smoke({ "--self-check" }, runtime.new(stripped_search_paths), {
 		print = function(message)
 			Test.eq(message, "Rex smoke self-check passed")
 		end,
@@ -150,7 +157,7 @@ Test.test("Rex smoke self-check exercises the real worker runner offline", funct
 end)
 
 Test.test("Rex smoke TUI self-check reads split paste markers, Tab and Enter on a PTY", function()
-	smoke({ "--self-check", "--transport", "tui" }, runtime.new(), {
+	smoke({ "--self-check", "--transport", "tui" }, runtime.new(stripped_search_paths), {
 		print = function(message)
 			Test.eq(message, "Rex smoke self-check passed")
 		end,
@@ -159,7 +166,7 @@ end)
 
 local function tui_input(waits)
 	local dir = Test.temp()
-	local worker = vim.fs.joinpath(dir, "worker.json")
+	local worker = util.fs.joinpath(dir, "worker.json")
 	local rt = runtime.new({ env = { ORC_WORKER_FILE = worker } })
 	rt.write(worker, rt.encode({ runId = "first", root = rt.path(dir, "repo") }))
 	local read, closed
@@ -177,46 +184,49 @@ local function tui_input(waits)
 			closed = true
 		end,
 	}
-	local ok, err = pcall(smoke, { "--fake-codex-tui", "--no-daemon", "[orc-run:first] Start" }, rt, {
-		io = { write = function() end, stdout = { flush = function() end } },
-		vim = setmetatable({
-			uv = setmetatable({
-				new_tty = function()
-					return tty
-				end,
-			}, { __index = vim.uv }),
-			wait = function(_, predicate)
-				for _, step in ipairs(assert(table.remove(waits, 1))) do
-					if step == "release" then
-						rt.write(rt.path(dir, "release"), "go\n")
-					elseif step == false then
-						read(nil, nil)
-					elseif step == "read error" then
-						read("fixture read failed", nil)
-					else
-						read(nil, step)
-					end
-					if predicate() then
-						return true
-					end
+	local steps, now = {}, 0
+	for _, phase in ipairs(waits) do
+		util.list_extend(steps, phase)
+	end
+	rt.clock = function()
+		return now
+	end
+	rt.sleep = function(ms)
+		now = now + ms
+		local step = table.remove(steps, 1)
+		if step == "release" then
+			rt.write(rt.path(dir, "release"), "go\n")
+		elseif step == false then
+			read(nil, nil)
+		elseif step == "read error" then
+			read("fixture read failed", nil)
+		elseif step then
+			read(nil, step)
+		end
+	end
+	local ok, err
+	Test.replace(uv, "new_tty", function()
+		return tty
+	end, function()
+		ok, err = pcall(smoke, { "--fake-codex-tui", "--no-daemon", "[orc-run:first] Start" }, rt, {
+			io = { write = function() end, stdout = { flush = function() end } },
+			require = function(name)
+				if name ~= "orc.cli" then
+					return require(name)
 				end
-				return false
+				return {
+					run = function(_, args, input)
+						Test.eq(args, { "hook", "worker-event" })
+						local event = rt.decode(input)
+						local text = event.prompt or event.last_assistant_message
+						events[#events + 1] = { event.hook_event_name, text:match("^[^\n]+") }
+						return { code = 0 }
+					end,
+				}
 			end,
-		}, { __index = vim }),
-		require = function(name)
-			Test.eq(name, "orc.cli")
-			return {
-				run = function(_, args, input)
-					Test.eq(args, { "hook", "worker-event" })
-					local event = rt.decode(input)
-					local text = event.prompt or event.last_assistant_message
-					events[#events + 1] = { event.hook_event_name, text:match("^[^\n]+") }
-					return { code = 0 }
-				end,
-			}
-		end,
-	})
-	assert(closed and #waits == 0)
+		})
+	end)
+	assert(closed and #steps == 0)
 	return ok, err, events
 end
 
@@ -270,18 +280,27 @@ Test.test("Rex smoke self-check rejects inconsistent worker state and interrupti
 	end
 
 	local exiting = runtime.new()
+	local complete
 	exiting.stream = function(_, opts)
-		vim.schedule(function()
-			assert(opts.on_exit)({ code = 1, signal = 0, stdout = "", stderr = "" })
-		end)
+		complete = assert(opts.on_exit)
 		return { stop = function() end }
 	end
-	Test.raises("exit = ", function()
+	exiting.sleep = function()
+		assert(complete)({ code = 1, signal = 0, stdout = "", stderr = "" })
+	end
+	Test.raises('event stream interruption failed.*"code":1', function()
 		smoke({ "--self-check" }, exiting)
 	end)
 
 	local stopped = false
 	local rt = runtime.new()
+	local now = 0
+	rt.clock = function()
+		return now
+	end
+	rt.sleep = function(ms)
+		now = now + ms
+	end
 	rt.stream = function()
 		return {
 			stop = function()
@@ -289,22 +308,14 @@ Test.test("Rex smoke self-check rejects inconsistent worker state and interrupti
 			end,
 		}
 	end
-	Test.raises("event stream interruption failed {}", function()
-		smoke({ "--self-check" }, rt, {
-			vim = setmetatable({
-				defer_fn = function() end,
-				wait = function(timeout, done)
-					Test.eq({ timeout, done() }, { 2000, false })
-					return false
-				end,
-			}, { __index = vim }),
-		})
+	Test.raises("event stream interruption failed", function()
+		smoke({ "--self-check" }, rt)
 	end)
 	Test.eq(stopped, true)
 end)
 
 local function fake_rex(options)
-	local temp = assert(vim.uv.fs_realpath(Test.temp()))
+	local temp = assert(uv.fs_realpath(Test.temp()))
 	local session = "session:fixture"
 	local rt = runtime.new({
 		env = {
@@ -314,7 +325,7 @@ local function fake_rex(options)
 		},
 	})
 	local state = { watches = 0, stops = 0, probes = 0, closes = 0 }
-	local parent, worker, launch, receive, exited
+	local parent, worker, launch, receive, exited, launcher_lock
 	local native, active, pasted, queued
 	local anchor = { block_id = rt.env.REX_BLOCK, host_id = "host" }
 	local owned = { block_id = "block:worker", host_id = "host" }
@@ -323,7 +334,7 @@ local function fake_rex(options)
 	-- Use an executable sentinel so normal Rex resolution runs with no real Rex on PATH.
 	local sentinel = rt.path(temp, "rex")
 	rt.write(sentinel, "#!/bin/sh\nexit 125\n")
-	assert(vim.uv.fs_chmod(sentinel, 448))
+	assert(uv.fs_chmod(sentinel, 448))
 
 	local now, timers = 0, {}
 	local function defer(callback, delay)
@@ -336,8 +347,8 @@ local function fake_rex(options)
 		return now
 	end
 	local function tui_hook(input)
-		local worker_rt = vim.tbl_extend("force", {}, rt, {
-			env = vim.tbl_extend("force", rt.env, {
+		local worker_rt = util.tbl_extend("force", {}, rt, {
+			env = util.tbl_extend("force", rt.env, {
 				ORC = "1",
 				ORC_ROLE = "implementer",
 				ORC_WORKER_FILE = worker,
@@ -378,21 +389,33 @@ local function fake_rex(options)
 	local function finish_worker()
 		local command = launch.command
 		Test.eq(
-			vim.list_slice(command, #command - 2),
+			util.list_slice(command, #command - 2),
 			{ rt.path(root, "bin", "orc"), "worker-run", worker }
 		)
-		assert(vim.tbl_contains(command, "ORC_WORKER_FILE=" .. worker))
-		assert(vim.tbl_contains(command, "PATH=" .. rt.path(parent, "bin")))
+		assert(util.tbl_contains(command, "ORC_WORKER_FILE=" .. worker))
+		assert(util.tbl_contains(command, "PATH=" .. rt.path(parent, "bin")))
+		local record = rt.decode((assert(rt.read(worker))))
+		assert(util.tbl_contains(command, "ORC_WORKER_RUN_ID=" .. record.runId))
+		Test.eq(
+			{ record.process.pid, record.process.name },
+			{ uv.os_getpid(), "luajit-2.1.1795877850" }
+		)
+		rt.remove(launcher_lock)
 		local worker_rt = runtime.new({
 			root = root,
 			cwd = launch.cwd,
-			env = vim.tbl_extend("force", rt.env, {
+			env = util.tbl_extend("force", rt.env, {
 				ORC_WORKER_FILE = worker,
+				ORC_WORKER_RUN_ID = record.runId,
 				REX_BLOCK = owned.block_id,
 				REX_SESSION = session,
 			}),
 		})
-		worker_rt.stream = rt.stream
+		local worker_stream = worker_rt.stream
+		worker_rt.stream = function(argv, opts, on_data)
+			assert(rt.exists(rt.path(launcher_lock, "ready.json")))
+			return worker_stream(argv, opts, on_data)
+		end
 		local result = cli.run(worker_rt, { "worker-run", worker })
 		assert(result.code == 0, result.err)
 		exited = true
@@ -401,9 +424,9 @@ local function fake_rex(options)
 		return { code = err and 1 or 0, stdout = rt.encode(value), stderr = err or "", signal = 0 }
 	end
 	rt.exec = function(argv, opts)
-		if vim.fs.basename(argv[1]) ~= "rex" then
+		if util.fs.basename(argv[1]) ~= "rex" then
 			if argv[1] == "git" and argv[2] == "init" then
-				parent = vim.fs.dirname(argv[#argv])
+				parent = util.fs.dirname(argv[#argv])
 				Test.eq(rt.env.GIT_DIR, nil)
 				if options.fixture_error then
 					return response({}, "fixture refused")
@@ -447,7 +470,13 @@ local function fake_rex(options)
 			end
 			if argv[9] == "process" then
 				return response(exited and { last_exit = { exit_code = 0 } } or {
-					child = { pid = 42, name = "nvim" },
+					child = {
+						pid = uv.os_getpid(),
+						name = "luajit-2.1.1795877850",
+						path = "/opt/homebrew/Cellar/luajit/2.1.1795877850/bin/luajit-2.1.1795877850",
+						argv0 = "luajit",
+						cwd = launch.cwd,
+					},
 				})
 			end
 			Test.eq(argv[9], "program_status")
@@ -475,15 +504,27 @@ local function fake_rex(options)
 			owned.flavor = input.layout.block.flavor
 			owned.creator_name = "com.superlogical.terminal"
 			launch = input.layout.block.options
-			assert(vim.tbl_contains(launch.command, "REX_SESSION=" .. session))
+			assert(util.tbl_contains(launch.command, "REX_SESSION=" .. session))
 			if options.tui then
 				for _, arg in ipairs(launch.command) do
 					worker = worker or arg:match("^ORC_WORKER_FILE=(.+)$")
 				end
 				assert(worker, "TUI launch is missing the worker file")
-				assert(vim.tbl_contains(launch.command, "--no-daemon"))
+				assert(util.tbl_contains(launch.command, "--no-daemon"))
 			else
 				worker = launch.command[#launch.command]
+				if not options.no_owned_block then
+					local run_id = assert(owned.label:match("^orc:([^:]+):"))
+					launcher_lock = worker .. "." .. run_id .. ".exec.lock"
+					rt.write(
+						rt.path(launcher_lock, "ready.json"),
+						rt.encode({
+							runId = run_id,
+							blockId = owned.block_id,
+							pid = uv.os_getpid(),
+						})
+					)
+				end
 			end
 			return response(options.no_owned_block and {} or { block_ids = { owned.block_id } })
 		elseif method == "block.event" then
@@ -512,12 +553,8 @@ local function fake_rex(options)
 		return response({}, options.close_error and "close lost its reply")
 	end
 	rt.stream = function(argv, opts, on_data)
-		if argv[1] == "codex" then
-			opts.env = vim.tbl_extend("force", opts.env, { REX_BLOCK = owned.block_id })
-			return stream(argv, opts, on_data)
-		end
 		Test.eq(
-			{ vim.fs.basename(argv[1]), argv[2], argv[3], argv[5] },
+			{ util.fs.basename(argv[1]), argv[2], argv[3], argv[5] },
 			{ "rex", "--autostart=false", "events", session }
 		)
 		state.watches = state.watches + 1
@@ -551,6 +588,9 @@ local function fake_rex(options)
 		end
 		local stopped = false
 		return {
+			running = function()
+				return not stopped
+			end,
 			stop = function()
 				if not stopped then
 					stopped = true
@@ -563,10 +603,10 @@ local function fake_rex(options)
 		}
 	end
 
-	local path = vim.env.PATH
-	local restore_path = Test.replace(vim.env, "PATH", temp .. ":" .. path)
+	local path = assert(os.getenv("PATH"))
+	assert(uv.os_setenv("PATH", temp .. ":" .. path))
+	rt.env.PATH = temp .. ":" .. path
 	local ok, err = pcall(smoke, options.tui and { "--transport", "tui" } or {}, rt, {
-		vim = setmetatable({ defer_fn = defer }, { __index = vim }),
 		require = options.reply and intercept_cli(function(active_rt, args, result)
 			if args[2] == options.reply.command then
 				options.reply.change(active_rt, result, worker)
@@ -576,8 +616,8 @@ local function fake_rex(options)
 			state.message = message
 		end,
 	})
-	local restored_path = vim.env.PATH
-	restore_path()
+	local restored_path = os.getenv("PATH")
+	assert(uv.os_setenv("PATH", path))
 	Test.eq(restored_path, temp .. ":" .. path)
 	state.retained = parent ~= nil and rt.exists(parent)
 	if state.retained then
@@ -696,11 +736,11 @@ end)
 
 Test.test("Rex smoke rejects mismatched ownership and worker evidence", function()
 	for _, case in ipairs({
-		{ "start", { pane = vim.NIL }, "no owned pane" },
+		{ "start", { pane = codec.null }, "no owned pane" },
 		{ "start", { runId = "another-run" }, "smoke pane ownership changed" },
 		{ "start", { pane = "block:other" }, "smoke pane ownership changed" },
-		{ "wait", { runId = "another-run" }, 'runId = "another-run"' },
-		{ "wait", { evidence = false }, "evidence = false" },
+		{ "wait", { runId = "another-run" }, '"runId":"another-run"' },
+		{ "wait", { evidence = false }, '"evidence":false' },
 		{ "close", { status = "pending" }, "close did not confirm ownership" },
 	}) do
 		local ok, err, state = fake_rex({
@@ -708,7 +748,7 @@ Test.test("Rex smoke rejects mismatched ownership and worker evidence", function
 				command = case[1],
 				change = function(rt, result)
 					Test.eq(result.code, 0)
-					result.out = rt.encode(vim.tbl_extend("force", result.result, case[2]))
+					result.out = rt.encode(util.tbl_extend("force", result.result, case[2]))
 				end,
 			},
 		})

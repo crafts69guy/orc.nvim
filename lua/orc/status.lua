@@ -1,8 +1,10 @@
+local codec = require("orc.codec")
+local util = require("orc.util")
 local M = {}
 local wt = require("orc.worktrees")
 
 local function scalar(value)
-	value = vim.trim(value)
+	value = util.trim(value)
 	local quote = value:sub(1, 1)
 	if quote == '"' or quote == "'" then
 		local close = value:find(quote, 2, true)
@@ -10,7 +12,7 @@ local function scalar(value)
 			return value:sub(2, close - 1)
 		end
 	end
-	return vim.trim((value:gsub("%s+#.*$", "")))
+	return util.trim((value:gsub("%s+#.*$", "")))
 end
 
 ---Read the first token after a plan's Base branch label.
@@ -25,7 +27,7 @@ end
 ---@return table[]
 function M.parse_tasks(plan)
 	local tasks, section, fence = {}, false, false
-	---@type {id:string|vim.NIL,goal:string|vim.NIL,size:string|vim.NIL,dependsOn:string[]}?
+	---@type {id:string|userdata,goal:string|userdata,size:string|userdata,dependsOn:string[]}?
 	local current
 	for line in (plan:gsub("\r\n", "\n") .. "\n"):gmatch("([^\n]*)\n") do
 		if line:match("^## ") then
@@ -37,7 +39,7 @@ function M.parse_tasks(plan)
 		elseif fence then
 			local prefix, key, value = line:match("^(%- )([%w_]+):%s*(.*)$")
 			if prefix then
-				current = { id = vim.NIL, goal = vim.NIL, size = vim.NIL, dependsOn = {} }
+				current = { id = codec.null, goal = codec.null, size = codec.null, dependsOn = {} }
 				tasks[#tasks + 1] = current
 			else
 				key, value = line:match("^  ([%w_]+):%s*(.*)$")
@@ -53,8 +55,8 @@ function M.parse_tasks(plan)
 			end
 		end
 	end
-	return vim.tbl_filter(function(task)
-		return task.id ~= vim.NIL and task.id ~= ""
+	return util.tbl_filter(function(task)
+		return task.id ~= codec.null and task.id ~= ""
 	end, tasks)
 end
 
@@ -75,16 +77,16 @@ function M.task_state(task)
 	if task.state then
 		return task.state
 	end
-	if task.merged ~= nil and task.merged ~= vim.NIL then
+	if task.merged ~= nil and task.merged ~= codec.null then
 		return "merged"
 	end
-	if task.agent ~= nil and task.agent ~= vim.NIL then
+	if task.agent ~= nil and task.agent ~= codec.null then
 		return task.agent.state
 	end
-	if task.report ~= nil and task.report ~= vim.NIL then
+	if task.report ~= nil and task.report ~= codec.null then
 		return task.report.status
 	end
-	if task.worktree ~= nil and task.worktree ~= vim.NIL then
+	if task.worktree ~= nil and task.worktree ~= codec.null then
 		return "worktree"
 	end
 	return "pending"
@@ -99,9 +101,9 @@ local function worktree_owner(branch, features, tasks, claims)
 		end
 	end
 	for _, feature in ipairs(features) do
-		local prefix = (feature.base ~= vim.NIL and feature.base or feature.feature) .. "--"
+		local prefix = (feature.base ~= codec.null and feature.base or feature.feature) .. "--"
 		local id = branch:sub(#prefix + 1)
-		if vim.startswith(branch, prefix) and id:match("^[%w_.-]+$") then
+		if branch:sub(1, #prefix) == prefix and id:match("^[%w_.-]+$") then
 			local priority = tasks[feature.feature][id] and 3 or 1
 			if priority > best then
 				owner, task_id, best = feature, id, priority
@@ -192,7 +194,7 @@ function M.collect(rt, cwd)
 	end
 	local stash = rt.exec({ "git", "stash", "list" }, { cwd = root })
 	if stash.code == 0 then
-		local count = #vim.split(stash.stdout, "\n", { trimempty = true })
+		local count = #util.split(stash.stdout, "\n", { trimempty = true })
 		if count > 0 then
 			local entries = count == 1 and "entry" or "entries"
 			local warning = ("%d stash %s (shared by all worktrees)"):format(count, entries)

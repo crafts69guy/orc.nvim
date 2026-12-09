@@ -1,4 +1,26 @@
+local util = require("orc.util")
+local uv = require("luv")
 local M = {}
+
+local function lua_files(path, pattern)
+	local files = {}
+	local request, err, code = uv.fs_scandir(path)
+	if not request then
+		assert(code == "ENOENT", err)
+		return files
+	end
+	while true do
+		local name = uv.fs_scandir_next(request)
+		if not name then
+			break
+		end
+		if name:match(pattern) then
+			files[#files + 1] = name
+		end
+	end
+	table.sort(files)
+	return files
+end
 
 ---Run a scaffold's own tests without dependencies, returning TAP-style totals.
 ---@param root string
@@ -7,8 +29,8 @@ local M = {}
 function M.run(root)
 	local old_path, saved = package.path, {}
 	package.path = root .. "/src/?.lua;" .. package.path
-	for _, file in ipairs(vim.fn.glob(root .. "/src/*.lua", false, true)) do
-		local name = vim.fs.basename(file):sub(1, -5)
+	for _, file in ipairs(lua_files(root .. "/src", "%.lua$")) do
+		local name = file:sub(1, -5)
 		saved[name] = package.loaded[name] or false
 		package.loaded[name] = nil
 	end
@@ -16,8 +38,8 @@ function M.run(root)
 	local test = {}
 	function test.eq(actual, expected)
 		assert(
-			vim.deep_equal(actual, expected),
-			"expected " .. vim.inspect(expected) .. ", got " .. vim.inspect(actual)
+			util.deep_equal(actual, expected),
+			"expected " .. tostring(expected) .. ", got " .. tostring(actual)
 		)
 	end
 	function test.error(kind, fn)
@@ -35,9 +57,9 @@ function M.run(root)
 			.. name
 			.. (ok and "" or (" " .. tostring(err)))
 	end
-	for _, file in ipairs(vim.fn.glob(root .. "/test/*_spec.lua", false, true)) do
+	for _, file in ipairs(lua_files(root .. "/test", "_spec%.lua$")) do
 		local ok, err = pcall(function()
-			assert(loadfile(file))()(test)
+			assert(loadfile(root .. "/test/" .. file))()(test)
 		end)
 		if not ok then
 			failed = failed + 1
@@ -56,9 +78,9 @@ end
 if
 	arg
 	and arg[0]
-	and vim.uv.fs_realpath(arg[0]) == vim.uv.fs_realpath(debug.getinfo(1, "S").source:sub(2))
+	and uv.fs_realpath(arg[0]) == uv.fs_realpath(debug.getinfo(1, "S").source:sub(2))
 then
-	local code, output = M.run(assert(vim.uv.cwd()))
+	local code, output = M.run(assert(uv.cwd()))
 	io.stdout:write(output)
 	if code ~= 0 then
 		error("fixture tests failed", 0)

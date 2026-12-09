@@ -1,6 +1,8 @@
+local codec = require("orc.codec")
 local mcp = require("orc.inkdrop_mcp")
 local runtime = require("orc.runtime")
-local uv = vim.uv
+local util = require("orc.util")
+local uv = require("luv")
 
 local function fixture()
 	return runtime.new({
@@ -27,7 +29,7 @@ local function backend(rt)
 		paths.backend,
 		rt.encode({
 			mcpServers = {
-				inkdrop = { env = vim.tbl_extend("force", values, { UNRELATED = "ignored" }) },
+				inkdrop = { env = util.tbl_extend("force", values, { UNRELATED = "ignored" }) },
 			},
 		})
 	)
@@ -348,7 +350,7 @@ local function initialized(rt)
 		id = 1,
 		result = {
 			protocolVersion = "2025-11-25",
-			capabilities = { tools = vim.empty_dict() },
+			capabilities = { tools = codec.empty_object() },
 			serverInfo = { name = "Inkdrop", version = "1.3.0" },
 		},
 	})
@@ -572,7 +574,7 @@ Test.test(
 				value.capabilities = {}
 			end,
 			function(value)
-				value.capabilities = vim.empty_dict()
+				value.capabilities = codec.empty_object()
 			end,
 			function(value)
 				value.capabilities.tools = false

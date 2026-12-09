@@ -1,5 +1,7 @@
+local codec = require("orc.codec")
+local util = require("orc.util")
+local uv = require("luv")
 local M = {}
-local uv = vim.uv
 local label = "io.crafts69guy.orc.inkdrop-mcp"
 local credential_keys = {
 	"INKDROP_LOCAL_USERNAME",
@@ -48,7 +50,7 @@ function M.paths(rt)
 	if config and (type(config) ~= "string" or config:sub(1, 1) ~= "/") then
 		fail("ORC_INKDROP_MCP_CONFIG must be an absolute path")
 	end
-	local dir = config and vim.fs.dirname(config)
+	local dir = config and util.fs.dirname(config)
 		or rt.path(home, "Library", "Application Support", "orc", "inkdrop-mcp")
 	return {
 		dir = dir,
@@ -62,7 +64,7 @@ end
 
 local function decode(rt, text, message)
 	local ok, value = pcall(rt.decode, text)
-	if not ok or type(value) ~= "table" or value == vim.NIL or vim.islist(value) then
+	if not ok or type(value) ~= "table" or codec.islist(value) then
 		fail(message)
 	end
 	return value
@@ -301,7 +303,7 @@ function M.check(rt, config)
 				method = "initialize",
 				params = {
 					protocolVersion = "2025-11-25",
-					capabilities = vim.empty_dict(),
+					capabilities = codec.empty_object(),
 					clientInfo = { name = "orc-health", version = "0.1.0" },
 				},
 			})
@@ -317,9 +319,9 @@ function M.check(rt, config)
 			or info.name ~= "Inkdrop"
 			or not metadata(info.version)
 			or type(value.capabilities) ~= "table"
-			or vim.islist(value.capabilities)
+			or codec.islist(value.capabilities)
 			or type(value.capabilities.tools) ~= "table"
-			or vim.islist(value.capabilities.tools)
+			or codec.islist(value.capabilities.tools)
 			or not protocols[negotiated]
 		then
 			return fail("endpoint returned an invalid MCP initialize response")
@@ -328,7 +330,10 @@ function M.check(rt, config)
 		request("POST", { jsonrpc = "2.0", method = "notifications/initialized" })
 		local catalog = response(
 			rt,
-			request("POST", { jsonrpc = "2.0", id = 2, method = "tools/list", params = vim.empty_dict() }),
+			request(
+				"POST",
+				{ jsonrpc = "2.0", id = 2, method = "tools/list", params = codec.empty_object() }
+			),
 			2
 		)
 		local tools = type(catalog.result) == "table" and catalog.result.tools
@@ -336,7 +341,7 @@ function M.check(rt, config)
 			catalog.jsonrpc ~= "2.0"
 			or catalog.error
 			or type(tools) ~= "table"
-			or not vim.islist(tools)
+			or not codec.islist(tools)
 		then
 			return fail("endpoint returned an invalid Inkdrop tool catalog")
 		end

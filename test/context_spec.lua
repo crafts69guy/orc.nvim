@@ -1,5 +1,6 @@
 local hooks = require("orc.hooks")
 local runtime = require("orc.runtime")
+local uv = require("luv")
 
 Test.test("context startup omits only guidance already injected by the Codex launcher", function()
 	local function fake(root, cwd, rule)
@@ -20,7 +21,7 @@ Test.test("context startup omits only guidance already injected by the Codex lau
 	installed.env.ORC_CODEX_CONTEXT_FINGERPRINT = advertised
 	local function start(rt, source, parent_pid)
 		local out
-		Test.replace(vim.uv, "os_getppid", function()
+		Test.replace(uv, "os_getppid", function()
 			return parent_pid or launch_pid
 		end, function()
 			out = hooks.run(rt, "session-start", rt.encode({ source = source })).out

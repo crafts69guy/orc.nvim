@@ -1,9 +1,12 @@
+local codec = require("orc.codec")
 local grid = require("orc.rex_grid")
+local rt = require("orc.runtime").new()
+local util = require("orc.util")
 
 local function view(name)
-	local root = vim.fs.dirname(debug.getinfo(1, "S").source:sub(2))
+	local root = util.fs.dirname(debug.getinfo(1, "S").source:sub(2))
 	local path = root .. "/fixtures/rex-grid/view-" .. name .. ".json"
-	return vim.json.decode(table.concat(vim.fn.readfile(path), "\n"))
+	return codec.decode(assert(rt.read(path)))
 end
 
 local function detach(node, block)
@@ -51,7 +54,7 @@ local function rects(node, out, rect)
 		rects(split.after, out)
 		return
 	end
-	local before, after = vim.deepcopy(rect), vim.deepcopy(rect)
+	local before, after = util.deepcopy(rect), util.deepcopy(rect)
 	local axis = split.direction == "horizontal" and 1 or 2
 	before[axis + 2] = rect[axis + 2] * split.ratio
 	after[axis] = after[axis] + before[axis + 2]
@@ -126,7 +129,7 @@ Test.test(
 		rects(before.layout, actual, { 0, 0, 1, 1 })
 		rects(after.layout, expected)
 		Test.eq(
-			vim.tbl_map(function(cell)
+			util.tbl_map(function(cell)
 				return cell.id
 			end, actual),
 			{

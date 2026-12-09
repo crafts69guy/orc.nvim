@@ -1,12 +1,15 @@
+local codec = require("orc.codec")
 local context = require("orc.context")
 local ink = require("orc.inkdrop")
 local runtime = require("orc.runtime")
+local support = require("test.support.harness")
+local util = require("orc.util")
 local BEGIN, END = "<!-- orc:begin -->", "<!-- orc:end -->"
 local MANAGED = BEGIN .. "\nold\n" .. END
 
 local function fake(options)
 	options = options or {}
-	local files, calls, requests = vim.deepcopy(options.files or {}), {}, {}
+	local files, calls, requests = util.deepcopy(options.files or {}), {}, {}
 	local rt = runtime.new({
 		cwd = options.cwd or "/repo",
 		env = {
@@ -53,7 +56,7 @@ local function fake(options)
 				end
 			end
 		end
-		local result = vim.tbl_keys(names)
+		local result = util.tbl_keys(names)
 		table.sort(result)
 		return result
 	end
@@ -63,7 +66,7 @@ local function fake(options)
 	rt.mkdir = function() end
 	rt.exec = function(argv, opts)
 		opts = opts or {}
-		calls[#calls + 1] = { argv = vim.deepcopy(argv), opts = vim.deepcopy(opts) }
+		calls[#calls + 1] = { argv = util.deepcopy(argv), opts = util.deepcopy(opts) }
 		local result = { code = 0, signal = 0, stdout = "", stderr = "" }
 		if argv[1] == "git" then
 			if argv[2] == "rev-parse" then
@@ -90,7 +93,7 @@ local function fake(options)
 			Test.eq(argv, { "curl", "--disable", "--config", "-" })
 			local config = {}
 			for key, value in opts.stdin:gmatch('([%w-]+) = "(.-)"\n') do
-				config[key] = vim.json.decode('"' .. value .. '"')
+				config[key] = codec.decode('"' .. value .. '"')
 			end
 			local path = config.url:match("^https?://[^/]+([^?]+)")
 			local query = {}
@@ -104,14 +107,14 @@ local function fake(options)
 				path = path,
 				query = query,
 				config = config,
-				body = config["data-binary"] and vim.json.decode(config["data-binary"]) or nil,
+				body = config["data-binary"] and codec.decode(config["data-binary"]) or nil,
 			}
 			requests[#requests + 1] = request
 			local doc, status, code = (options.respond or function(_request, _requests)
 				return {}
 			end)(request, requests)
 			result.code = code or 0
-			result.stdout = (type(doc) == "string" and doc or vim.json.encode(doc))
+			result.stdout = (type(doc) == "string" and doc or codec.encode(doc))
 				.. "\n"
 				.. tostring(status or 200)
 			result.stderr = options.curl_stderr or ""
@@ -171,10 +174,10 @@ local function check_finding(document, name, status)
 			return item
 		end
 	end
-	error("missing finding " .. name .. ": " .. vim.inspect(document.findings))
+	error("missing finding " .. name .. ": " .. support.describe(document.findings))
 end
 local function note(id, fields)
-	return vim.tbl_extend("force", {
+	return util.tbl_extend("force", {
 		_id = id,
 		_rev = "1",
 		title = "Request",
@@ -203,7 +206,7 @@ Test.test("integrations Inkdrop config, enable flags and safe health probes", fu
 	Test.eq(ink.probe(rt), { version = "6" })
 	local curl = calls[#calls]
 	assert(not table.concat(curl.argv, " "):find("private", 1, true))
-	assert(curl.opts.stdin:find(vim.base64.encode('alice:private"\\secret'), 1, true))
+	assert(curl.opts.stdin:find(codec.base64('alice:private"\\secret'), 1, true))
 	assert(curl.opts.stdin:find('noproxy = "*"\n', 1, true))
 	assert(curl.opts.timeout == 2500)
 	for _, env in ipairs({
@@ -216,7 +219,7 @@ Test.test("integrations Inkdrop config, enable flags and safe health probes", fu
 		Test.eq(ink.flag(disabled), false)
 	end
 	local unset = fake({ config = false })
-	Test.eq(ink.config(unset).book, vim.NIL)
+	Test.eq(ink.config(unset).book, codec.null)
 	Test.eq(ink.flag(unset), false)
 	local fallback = fake({ config = "orc.inkdropbook book:main\n" })
 	Test.eq(ink.flag(fallback), { id = "book:main", name = "book:main" })
@@ -231,7 +234,7 @@ Test.test(
 			local rt, files = fake({
 				respond = function(req)
 					if req.method == "GET" then
-						return vim.deepcopy(blank)
+						return util.deepcopy(blank)
 					end
 					return { ok = true, id = "note:created" }
 				end,
@@ -240,7 +243,7 @@ Test.test(
 			Test.eq(ink.run(rt, { "pull", "f" }).out, "changed: no\n")
 			Test.eq(ink.push(rt, "/repo", "f", { done = false }).code, 0)
 			Test.eq(ink.run(rt, { "push", "new", "--done" }).code, 0)
-			assert(vim.json.decode(files["/repo/.scratch/new/inkdrop.json"]).noteId == "note:created")
+			assert(codec.decode(files["/repo/.scratch/new/inkdrop.json"]).noteId == "note:created")
 		end, {
 			{ feature = "other", tasks = {} },
 			{ feature = "f", tasks = { { id = "T1", agent = { state = "working" } } } },
@@ -285,7 +288,7 @@ Test.test(
 					if req.method == "GET" then
 						for _, item in ipairs(notes) do
 							if req.path == "/" .. item._id then
-								return vim.deepcopy(item)
+								return util.deepcopy(item)
 							end
 						end
 					end
@@ -444,7 +447,7 @@ Test.test(
 		end
 		local result = context.run(broken, { "--json" })
 		Test.eq(result.code, 1)
-		check_finding(vim.json.decode(result.out), "context", "fail")
+		check_finding(codec.decode(result.out), "context", "fail")
 	end
 )
 
@@ -604,7 +607,7 @@ Test.test("integrations Inkdrop managed markers preserve user bytes and refuse d
 		"# title\r\nBase branch: feat/x # comment\r\n## Decisions\r\n- keep\r\n  detail\r\n\r\n## Tasks\n",
 		{
 			{ id = "T1", goal = "done", merged = { commit = "abcdef12345" } },
-			{ id = "T2", goal = vim.NIL, merged = vim.NIL, agent = { state = "working" } },
+			{ id = "T2", goal = codec.null, merged = codec.null, agent = { state = "working" } },
 			{ id = "T3", report = { status = "blocked" } },
 			{ id = "T4", worktree = "/wt" },
 			{ id = "T5" },
@@ -687,7 +690,7 @@ Test.test(
 				respond = function(req)
 					if req.path == "/books" then
 						return {
-							{ _id = "book:parent", name = "Orc", parentBookId = vim.NIL },
+							{ _id = "book:parent", name = "Orc", parentBookId = codec.null },
 							{ _id = "book:main", name = "repo", parentBookId = "book:parent" },
 						}
 					end
@@ -744,7 +747,7 @@ Test.test(
 		})
 		local result = ink.run(rt, { "inbox", "--json" })
 		Test.eq(result.code, 0)
-		local list = vim.json.decode(result.out)
+		local list = codec.decode(result.out)
 		Test.eq(
 			list,
 			{ schemaVersion = 1, notes = { { id = "note:open", title = "Request", updatedAt = 1 } } }
@@ -784,8 +787,8 @@ Test.test("integrations Inkdrop claim retries revision conflict from a fresh GET
 		Test.eq(requests[4].body._rev, "2")
 		Test.eq(requests[4].body.tags, { "tag:orc" })
 		assert(result.out:find("# Request\n\nspec", 1, true))
-		local link = vim.json.decode(files["/repo/.scratch/feature/inkdrop.json"])
-		Test.eq(link.specHash, vim.fn.sha256("spec"))
+		local link = codec.decode(files["/repo/.scratch/feature/inkdrop.json"])
+		Test.eq(link.specHash, codec.sha256("spec"))
 		expect_error(ink.run(rt, { "claim", "note:request", "feature" }), "already linked")
 	end)
 end)
@@ -830,13 +833,13 @@ Test.test(
 				files = { ["/repo/.scratch/f/plan.md"] = "# Feature\nBase branch: feat/x\n" },
 				respond = function(req)
 					if req.method == "GET" then
-						return vim.deepcopy(doc)
+						return util.deepcopy(doc)
 					end
 					if req.body._id then
 						doc = req.body
 						return { ok = true }
 					end
-					doc = vim.tbl_extend("force", doc, req.body)
+					doc = util.tbl_extend("force", doc, req.body)
 					return { id = "note:new" }
 				end,
 			})
@@ -864,9 +867,9 @@ Test.test("integrations Inkdrop pull tracks changed spec and refuses missing lin
 	local doc = note("note:x", { body = "spec\n" .. MANAGED })
 	local rt, files = fake({
 		files = {
-			["/repo/.scratch/f/inkdrop.json"] = vim.json.encode({
+			["/repo/.scratch/f/inkdrop.json"] = codec.encode({
 				noteId = "note:x",
-				specHash = vim.fn.sha256("spec"),
+				specHash = codec.sha256("spec"),
 			}),
 		},
 		respond = function()
@@ -876,10 +879,7 @@ Test.test("integrations Inkdrop pull tracks changed spec and refuses missing lin
 	Test.eq(ink.run(rt, { "pull", "f" }).out, "changed: no\n")
 	doc.body = "new spec\n" .. MANAGED
 	Test.eq(ink.run(rt, { "pull", "f" }).out, "changed: yes\n\nnew spec\n")
-	Test.eq(
-		vim.json.decode(files["/repo/.scratch/f/inkdrop.json"]).specHash,
-		vim.fn.sha256("new spec")
-	)
+	Test.eq(codec.decode(files["/repo/.scratch/f/inkdrop.json"]).specHash, codec.sha256("new spec"))
 	expect_error(ink.run(rt, { "pull", "missing" }), "no linked note")
 	doc.body = BEGIN
 	expect_error(ink.run(rt, { "pull", "f" }), "damaged")
@@ -922,7 +922,7 @@ Test.test(
 			"owner/repo",
 			{ id = "L001", up = 2, down = 0, scope = "orc", feature = "f", text = string.rep("a", 70) }
 		)
-		assert(vim.fn.strchars(rendered.title:match("L001 (.*)")) == 60)
+		assert(util.utf8_count(rendered.title:match("L001 (.*)")) == 60)
 		assert(rendered.block:find("lesson: owner/repo/L001", 1, true))
 		local plain = ink.render_lesson(
 			"repo",
@@ -972,7 +972,7 @@ Test.test("integrations Inkdrop lessons creates updates drops and skips foreign 
 			if req.method == "GET" then
 				for _, item in ipairs(records) do
 					if req.path == "/" .. item._id then
-						return vim.deepcopy(item)
+						return util.deepcopy(item)
 					end
 				end
 			end
@@ -1060,7 +1060,7 @@ Test.test(
 		check_finding(result, "budget")
 		local run = context.run(rt, { "--json", "--scope=project" })
 		Test.eq(run.code, 0)
-		for _, source in ipairs(vim.json.decode(run.out).sources) do
+		for _, source in ipairs(codec.decode(run.out).sources) do
 			Test.eq(source.scope, "project")
 		end
 		Test.eq(context.run(rt, { "--scope", "user" }).code, 1)

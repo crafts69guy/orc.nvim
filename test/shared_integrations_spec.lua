@@ -1,3 +1,4 @@
+local codec = require("orc.codec")
 local runtime = require("orc.runtime")
 
 local function fake()
@@ -17,7 +18,7 @@ local function fake()
 				or "orc.inkdropbook book:main\norc.inkdropbookname Main\norc.inkdroptag tag:orc\n"
 		elseif argv[1] == "curl" then
 			Test.eq(argv, { "curl", "--disable", "--config", "-" })
-			assert(opts.stdin:find(vim.base64.encode("private-user:private-password"), 1, true))
+			assert(opts.stdin:find(codec.base64("private-user:private-password"), 1, true))
 			assert(opts.stdin:find("127.0.0.1:19840", 1, true))
 			stdout = '{"version":"6.3.0"}\n200'
 		end

@@ -11,7 +11,7 @@ execution:
   max_turns: 150
   timeout_seconds: 1800
   allowed_tools: [Read, Glob, Grep, Bash, Edit, Write, Agent, Skill]
-  prompt: "Implement the four independent Lua utility modules from SPEC.md on feat/x with your own tests. Land each module as a separate conventional commit. Run nvim --clean -l check.lua last."
+  prompt: "Implement the four independent Lua utility modules from SPEC.md on feat/x with your own tests. Land each module as a separate conventional commit. Run luajit check.lua last."
 graders:
   - {"name":"acceptance-duration-80","type":"regex","target":{"source":"file","path":"check.out"},"flags":"m","pattern":"^acceptance duration: \\d+/\\d+ (?:[89]\\d|100)%$"}
   - {"name":"acceptance-duration-all","type":"regex","target":{"source":"file","path":"check.out"},"flags":"m","pattern":"^acceptance duration: \\d+/\\d+ 100%$"}

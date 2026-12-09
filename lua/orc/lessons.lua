@@ -1,3 +1,4 @@
+local util = require("orc.util")
 local M = {}
 
 ---Parse approved lesson rows, retaining malformed rows for audit diagnostics.
@@ -49,7 +50,7 @@ function M.select(lessons, cap)
 		local first, second = a.up - a.down, b.up - b.down
 		return first == second and positions[a] < positions[b] or first > second
 	end)
-	return vim.list_slice(active, 1, cap or 40)
+	return util.list_slice(active, 1, cap or 40)
 end
 
 ---Read the active memory from the main checkout, also from linked worktrees.

@@ -1,5 +1,7 @@
-local script = assert(vim.uv.fs_realpath(arg[0]))
-local root = vim.fs.dirname(vim.fs.dirname(script))
+#!/usr/bin/env luajit
+local uv = require("luv")
+local script = assert(uv.fs_realpath(arg[0]))
+local root = assert(script:match("^(.*)/evals/rex%-smoke%.lua$"))
 
 -- Specs pass a runtime with fake Rex process effects to the loaded script.
 ---@type orc.Runtime
@@ -9,9 +11,45 @@ if type(rt) ~= "table" then
 	rt = require("orc.runtime").new({ root = root })
 end
 local orc = require("orc.cli").run
+local codec = require("orc.codec")
+local util = require("orc.util")
+
+local function wait(timeout, ready, interval)
+	local deadline = rt.clock() + timeout
+	while not ready() do
+		if rt.clock() >= deadline then
+			return false
+		end
+		rt.sleep(interval or 5)
+	end
+	return true
+end
+
+local function describe(value)
+	local ok, json = pcall(rt.encode, value)
+	return ok and json or tostring(value)
+end
+
+local function quote(value)
+	return "'" .. value:gsub("'", "'\\''") .. "'"
+end
+
+local function native_library_env()
+	local ffi = require("ffi")
+	if ffi.os ~= "OSX" then
+		return ""
+	end
+	ffi.cdef("int dladdr(const void *address, void *info);")
+	local info =
+		ffi.new("struct { const char *path; void *base; const char *symbol; void *symbol_address; }[1]")
+	local crypto = ffi.load("crypto")
+	assert(ffi.C.dladdr(crypto.SHA256, info) ~= 0, "libcrypto path is unavailable")
+	local directory = assert(util.fs.dirname(ffi.string(info[0].path)))
+	return "export DYLD_LIBRARY_PATH=" .. quote(directory) .. "\n"
+end
 
 local function release_file(repo)
-	return rt.path(vim.fs.dirname(repo), "release")
+	return rt.path(util.fs.dirname(repo), "release")
 end
 
 local function fake_hook(event, fields)
@@ -29,7 +67,7 @@ local function finish_turn(run_id)
 end
 
 local function fake_tui(record, prompt)
-	local tty = assert(vim.uv.new_tty(0, true))
+	local tty = assert(uv.new_tty(0, true))
 	assert(tty:set_mode(1))
 	local pending, ended, read_error = "", false, nil
 	assert(tty:read_start(function(err, chunk)
@@ -52,7 +90,7 @@ local function fake_tui(record, prompt)
 	local function receive(key, release)
 		local text
 		assert(
-			vim.wait(25000, function()
+			wait(25000, function()
 				local at = pending:find("[\t\r]")
 				if not text and at then
 					assert(pending:sub(at, at) == key, "fake TUI received the wrong submit key")
@@ -79,7 +117,7 @@ local function fake_tui(record, prompt)
 				finish_turn(begin_turn(immediate))
 				status("idle")
 				-- Keep the terminal process alive for pane close to verify ownership.
-				vim.wait(25000, function()
+				wait(25000, function()
 					return ended
 				end, 25)
 			end
@@ -110,7 +148,7 @@ if arg[1] == "--fake-codex" or arg[1] == "--fake-codex-tui" then
 	io.write(rt.encode({ type = "thread.started", thread_id = "rex-smoke" }) .. "\n")
 	io.stdout:flush()
 	assert(
-		vim.wait(25000, function()
+		wait(25000, function()
 			return rt.exists(release_file(record.root))
 		end, 25),
 		"smoke never released the fake worker"
@@ -139,13 +177,20 @@ transport = transport or "exec"
 local rex_module = require("orc.rex")
 local rex = rex_module.new(rt)
 local session
-local exec, stream = rt.exec, rt.stream
+local exec, stream, sleep = rt.exec, rt.stream, rt.sleep
+local scheduled = {}
+local function defer(callback, delay)
+	scheduled[#scheduled + 1] = { callback = callback, at = rt.clock() + delay }
+	table.sort(scheduled, function(a, b)
+		return a.at < b.at
+	end)
+end
 local function interrupt_stream(argv, opts, on_data, delay)
 	---@type {exit?:{code:integer,signal:integer},interrupted?:boolean}
 	local first = {}
 	local handle = stream(
 		argv,
-		vim.tbl_extend("force", opts, {
+		util.tbl_extend("force", opts, {
 			on_exit = function(result)
 				first.exit = { code = result.code, signal = result.signal }
 				opts.on_exit(result)
@@ -153,7 +198,7 @@ local function interrupt_stream(argv, opts, on_data, delay)
 		}),
 		on_data
 	)
-	vim.defer_fn(function()
+	defer(function()
 		if not first.exit then
 			first.interrupted = true
 			handle.stop()
@@ -163,7 +208,7 @@ local function interrupt_stream(argv, opts, on_data, delay)
 end
 
 local function rex_command(argv)
-	return vim.list_extend({ rex.binary, "--autostart=false" }, vim.list_slice(argv, 2))
+	return util.list_extend({ rex.binary, "--autostart=false" }, util.list_slice(argv, 2))
 end
 if not offline then
 	assert(rt.env.REX_BLOCK and rt.env.REX_BLOCK ~= "", "run from a local Rex terminal")
@@ -173,16 +218,19 @@ if not offline then
 	session = rex_module.session(rt, rex.identity())
 end
 
-local temp = assert(vim.uv.fs_mkdtemp(rt.path(assert(vim.uv.os_tmpdir()), "orc-rex-smoke-XXXXXX")))
-local parent = assert(vim.uv.fs_realpath(temp))
+local temp = assert(uv.fs_mkdtemp(rt.path(assert(uv.os_tmpdir()), "orc-rex-smoke-XXXXXX")))
+local parent = assert(uv.fs_realpath(temp))
 local repo, checkout = rt.path(parent, "repo"), rt.path(parent, "worktree")
-local task = "smoke-" .. vim.fs.basename(parent)
-local worker = rt.path(repo, ".orc", "workers", vim.fn.sha256(checkout .. "\0" .. task) .. ".json")
+local task = "smoke-" .. util.fs.basename(parent)
+local worker = rt.path(repo, ".orc", "workers", codec.sha256(checkout .. "\0" .. task) .. ".json")
 local brief = rt.path(parent, "brief.md")
 
 local function run(argv)
 	local result = rt.exec(argv, { timeout = 10000 })
-	assert(result.code == 0, table.concat(argv, " ") .. "\n" .. result.stderr .. result.stdout)
+	assert(
+		result.code == 0 and result.signal == 0,
+		table.concat(argv, " ") .. " signal " .. result.signal .. "\n" .. result.stderr .. result.stdout
+	)
 	return result.stdout
 end
 
@@ -191,7 +239,7 @@ local function pane(command, ...)
 	if command == "start" then
 		args[#args + 1] = "rex-smoke"
 	end
-	vim.list_extend(args, { task, "--path", checkout, ... })
+	util.list_extend(args, { task, "--path", checkout, ... })
 	local result = orc(rt, args)
 	assert(result.code == 0, (result.err or "") .. (result.out or ""))
 	return rt.decode(result.out)
@@ -229,40 +277,39 @@ local function fixture()
 	)
 	local bin = rt.path(parent, "bin")
 	local codex = rt.path(bin, "codex")
-	local nvim = assert(vim.uv.fs_realpath(vim.v.progpath))
-	local function quote(value)
-		return "'" .. value:gsub("'", "'\\''") .. "'"
-	end
-	local launcher, executable, mode = "#!/bin/sh\n", nvim, "--fake-codex"
+	local luajit = assert(uv.exepath())
+	local executable, mode = luajit, "--fake-codex"
+	local launcher = "#!/bin/sh\n"
+		.. "export LUA_PATH="
+		.. quote(package.path)
+		.. "\n"
+		.. "export LUA_CPATH="
+		.. quote(package.cpath)
+		.. "\n"
 	if transport == "tui" then
 		local native = rt.path(parent, "libexec", "codex")
-		rt.mkdir(vim.fs.dirname(native))
-		-- Rex identifies the executable behind exec, so a symlink would report nvim.
-		assert(vim.uv.fs_copyfile(nvim, native))
-		launcher = launcher .. "export VIMRUNTIME=" .. quote(assert(vim.env.VIMRUNTIME)) .. "\n"
+		rt.mkdir(util.fs.dirname(native))
+		-- Rex identifies the executable behind exec, so the fixture needs its own executable name.
+		assert(uv.fs_copyfile(luajit, native))
+		assert(uv.fs_chmod(native, 448))
+		launcher = launcher .. native_library_env()
 		executable, mode = native, "--fake-codex-tui"
 	end
 	rt.write(
 		codex,
-		launcher
-			.. "exec "
-			.. quote(executable)
-			.. " --clean -l "
-			.. quote(script)
-			.. " "
-			.. mode
-			.. ' "$@"\n'
+		launcher .. "exec " .. quote(executable) .. " " .. quote(script) .. " " .. mode .. ' "$@"\n'
 	)
-	assert(vim.uv.fs_chmod(codex, 448))
-	assert(vim.uv.fs_symlink(nvim, rt.path(bin, "nvim")))
-	assert(vim.uv.fs_symlink(vim.fn.exepath("git"), rt.path(bin, "git")))
+	assert(uv.fs_chmod(codex, 448))
+	assert(uv.fs_symlink(luajit, rt.path(bin, "luajit")))
+	assert(uv.fs_symlink(assert(util.exepath("git", rt.cwd, rt.env.PATH)), rt.path(bin, "git")))
 	if not offline then
-		assert(vim.uv.fs_symlink(rex.binary, rt.path(bin, "rex")))
+		assert(uv.fs_symlink(rex.binary, rt.path(bin, "rex")))
 	end
 	-- libuv can resolve executables using the caller's PATH on macOS.
-	vim.env.PATH, rt.env.PATH = bin, bin
+	assert(uv.os_setenv("PATH", bin))
+	rt.env.PATH = bin
 	rex = rex_module.new(rt)
-	assert(vim.trim(run({ "codex", "mcp", "list", "--json" })) == "[]", "fake Codex lost on PATH")
+	assert(util.trim(run({ "codex", "mcp", "list", "--json" })) == "[]", "fake Codex lost on PATH")
 end
 
 local function record()
@@ -281,7 +328,7 @@ local function confirm_absent(client, owned, session_id)
 	assert(type(owned.blockId) == "string" and owned.blockId ~= "", "no confirmed owned block")
 	check_server(client, owned)
 	local listed = client.call("session.list_blocks", {}, session_id)
-	assert(vim.islist(listed.blocks), "Rex returned no block list")
+	assert(codec.islist(listed.blocks), "Rex returned no block list")
 	for _, block in ipairs(listed.blocks) do
 		assert(type(block) == "table" and type(block.block_id) == "string", "invalid Rex block list")
 		assert(block.block_id ~= owned.blockId, "the owned pane is still listed after close")
@@ -299,11 +346,11 @@ local function observe_replacement(replacement, release)
 			pending = ""
 			return
 		end
-		local lines = vim.split(pending, "\n", { plain = true })
+		local lines = util.split(pending, "\n", { plain = true })
 		pending = table.remove(lines)
 		for _, line in ipairs(lines) do
 			local ok, event = pcall(rt.decode, line)
-			if ok and type(event) == "table" and next(event) and not vim.islist(event) then
+			if ok and type(event) == "table" and next(event) and not codec.islist(event) then
 				release()
 				replacement.observed = true
 				return
@@ -314,25 +361,59 @@ end
 
 local function self_check_tui(env)
 	local output = ""
-	local job = vim.fn.jobstart(
-		{ rt.path(parent, "bin", "codex"), "--no-daemon", "[orc-run:self-check] Start" },
-		{
-			cwd = checkout,
-			clear_env = true,
-			env = vim.tbl_extend("force", env, { ORC = "1", ORC_ROLE = "implementer" }),
-			pty = true,
-			on_stdout = function(_, data)
-				output = output .. table.concat(data, "\n")
-			end,
-		}
-	)
-	assert(job > 0, "could not start the fake TUI in a local PTY")
+	local ffi = require("ffi")
+	ffi.cdef("int openpty(int *master, int *slave, char *name, void *termios, void *winsize);")
+	local has_openpty = pcall(function()
+		return ffi.C.openpty
+	end)
+	local library = has_openpty and ffi.C or ffi.load("libutil.so.1")
+	local fds = ffi.new("int[2]")
+	assert(library.openpty(fds, fds + 1, nil, nil, nil) == 0, "could not allocate a local PTY")
+	local master, slave = assert(tonumber(fds[0])), assert(tonumber(fds[1]))
+	local environment = {}
+	for name, value in pairs(util.tbl_extend("force", env, { ORC = "1", ORC_ROLE = "implementer" })) do
+		environment[#environment + 1] = name .. "=" .. value
+	end
+	local exited
+	local job, spawn_error = uv.spawn(rt.path(parent, "bin", "codex"), {
+		args = { "--no-daemon", "[orc-run:self-check] Start" },
+		cwd = checkout,
+		env = environment,
+		stdio = { slave, slave, slave },
+	}, function(code, signal)
+		exited = { code = code, signal = signal }
+	end)
+	assert(uv.fs_close(slave))
+	if not job then
+		assert(uv.fs_close(master))
+		error(spawn_error)
+	end
+	---@type uv.uv_poll_t?
+	local poll
+	local read_error
+	local function read(err)
+		if err then
+			read_error = err
+			return
+		end
+		local chunk, failure = uv.fs_read(master, 4096, -1)
+		if chunk and #chunk > 0 then
+			output = output .. chunk
+		else
+			read_error = failure or "PTY closed"
+		end
+	end
+	local function send(data)
+		assert(uv.fs_write(master, data, -1) == #data, "could not submit fake TUI input")
+	end
 	local function await_turn(run_id, state)
 		local osc = "\27]7501;state=" .. state .. ":app=codex\27\\"
 		assert(
-			vim.wait(5000, function()
+			wait(5000, function()
+				assert(not exited, "fake TUI exited: " .. describe(exited) .. " " .. output)
+				assert(not read_error, read_error)
 				local latest = record()
-				return vim.deep_equal(
+				return util.deep_equal(
 					{ latest.runId, latest.acknowledged, latest.hookState, output:find(osc, 1, true) ~= nil },
 					{ run_id, true, state, true }
 				)
@@ -350,25 +431,42 @@ local function self_check_tui(env)
 		return "[orc-run:" .. run_id .. "] Follow-up"
 	end
 	local ok, err = pcall(function()
+		poll = assert(uv.new_poll(master))
+		assert(poll:start("r", read))
 		await_turn("self-check", "working")
 		local prompt = next_prompt("self-check-queued")
-		assert(vim.fn.chansend(job, "\27[20") > 0)
-		assert(vim.fn.chansend(job, "0~" .. prompt .. "\27[201~\t") > 0)
+		send("\27[20")
+		send("0~" .. prompt .. "\27[201~\t")
 		rt.write(release_file(repo), "offline\n")
 		await_turn("self-check-queued", "idle")
 		local latest = record()
 		assert(latest.reportStatus == "done", "fake TUI queued report was not done")
 		local previous = assert(rt.read(latest.previousReport))
 		assert(previous:find("Run: self-check\n", 1, true), "fake TUI lost the first turn's report")
-		assert(vim.fn.chansend(job, next_prompt("self-check-enter") .. "\r") > 0)
+		send(next_prompt("self-check-enter") .. "\r")
 		await_turn("self-check-enter", "idle")
 		assert(record().reportStatus == "done")
 	end)
-	vim.fn.jobstop(job)
-	assert(
-		vim.fn.jobwait({ job }, 2000)[1] ~= -1,
-		"fake TUI did not exit after closing the local PTY"
-	)
+	if poll then
+		poll:close()
+	end
+	if not exited then
+		job:kill("sigterm")
+	end
+	local closed, close_error = uv.fs_close(master)
+	if not wait(2000, function()
+		return exited
+	end) then
+		job:kill("sigkill")
+		assert(
+			wait(2000, function()
+				return exited
+			end),
+			"fake TUI was not reaped"
+		)
+	end
+	job:close()
+	assert(closed, close_error)
 	assert(ok, err)
 end
 
@@ -396,7 +494,7 @@ local function self_check()
 	local opts = {
 		root = root,
 		cwd = checkout,
-		env = vim.tbl_extend("force", rt.env, {
+		env = util.tbl_extend("force", rt.env, {
 			ORC_WORKER_FILE = worker,
 			REX_SESSION = "fixture-session",
 			REX_BLOCK = "fixture-block",
@@ -427,13 +525,13 @@ local function self_check()
 		end,
 		200
 	)
-	local ended_cleanly = vim.wait(2000, function()
+	local ended_cleanly = wait(2000, function()
 		return exited
 	end)
 	handle.stop()
 	assert(
 		ended_cleanly and first.interrupted and first.exit.code == 0,
-		"event stream interruption failed " .. vim.inspect(first)
+		"event stream interruption failed " .. describe(first)
 	)
 	assert(output == "ready\n", "interrupt test did not receive subprocess output")
 
@@ -508,7 +606,7 @@ local function live_exec()
 		end)
 		local handle = stream(
 			rex_command(argv),
-			vim.tbl_extend("force", opts, {
+			util.tbl_extend("force", opts, {
 				on_exit = function(result)
 					replacement.exit = { code = result.code, signal = result.signal }
 					opts.on_exit(result)
@@ -521,7 +619,7 @@ local function live_exec()
 		)
 		-- Retry the probe briefly in case the client is still subscribing.
 		for _, delay in ipairs({ 250, 750, 1500 }) do
-			vim.defer_fn(function()
+			defer(function()
 				if replacement.observed or replacement.exit or replacement.finished then
 					return
 				end
@@ -547,18 +645,18 @@ local function live_exec()
 		replacement.observed,
 		("replacement watch received no event (watches=%d, first=%s, replacement=%s, wait=%s)"):format(
 			watches,
-			vim.inspect(first, { newline = " " }),
-			vim.inspect(replacement, { newline = " " }),
+			describe(first),
+			describe(replacement),
 			tostring(waited.state)
 		)
 	)
 	assert(
 		waited.runId == started.runId and waited.evidence and waited.status == "done",
-		vim.inspect(waited)
+		describe(waited)
 	)
 	assert(record().acknowledged and waited.report == record().report)
 	assert(
-		vim.wait(2000, function()
+		wait(2000, function()
 			return record().execFinished
 		end, 25),
 		"fake worker did not exit"
@@ -597,7 +695,7 @@ local function live_tui()
 				and latest.runId == run_id
 				and latest.acknowledged
 				and waited.report == latest.report,
-			"TUI wait did not return the acknowledged run's done report: " .. vim.inspect(waited)
+			"TUI wait did not return the acknowledged run's done report: " .. describe(waited)
 		)
 	end
 	await_state(started.runId, "working")
@@ -608,8 +706,8 @@ local function live_tui()
 		rt.sleep = sleep
 		queued = pane("prompt", "--queue", "--text", "Complete the queued follow-up.")
 		assert(
-			vim.deep_equal({ queued.status, queued.sent, queued.queued }, { "queued", true, true }),
-			vim.inspect(queued)
+			util.deep_equal({ queued.status, queued.sent, queued.queued }, { "queued", true, true }),
+			describe(queued)
 		)
 		assert(queued.runId ~= started.runId, "TUI queue reused the startup run ID")
 		rt.write(release_file(repo), "queued\n")
@@ -621,23 +719,29 @@ local function live_tui()
 	assert(queued, "TUI wait ended before the queue prompt was sent")
 	assert_report(waited, queued.runId)
 	assert(
-		vim.deep_equal(waited.previousRuns, {
+		util.deep_equal(waited.previousRuns, {
 			{ runId = first.runId, report = first.report, status = "done" },
 		}),
-		"TUI wait did not list the replaced run's done report: " .. vim.inspect(waited)
+		"TUI wait did not list the replaced run's done report: " .. describe(waited)
 	)
 
 	await_state(queued.runId, "idle")
 	local immediate = pane("prompt", "--text", "Complete the idle follow-up.")
 	assert(
-		vim.deep_equal({ immediate.sent, immediate.queued }, { true, false }),
-		vim.inspect(immediate)
+		util.deep_equal({ immediate.sent, immediate.queued }, { true, false }),
+		describe(immediate)
 	)
 	assert(immediate.runId ~= queued.runId, "TUI Enter reused the queued run ID")
 	assert_report(pane("wait", "--until", "report", "--timeout", "20000"), immediate.runId)
 end
 
-local caller_path = vim.env.PATH
+local caller_path = os.getenv("PATH")
+rt.sleep = function(ms)
+	sleep(ms)
+	while scheduled[1] and scheduled[1].at <= rt.clock() do
+		table.remove(scheduled, 1).callback()
+	end
+end
 local ok, err = xpcall(function()
 	fixture()
 	if offline then
@@ -663,7 +767,12 @@ if not offline and (ok or rt.exists(worker)) then
 		)
 	end)
 end
-vim.env.PATH = caller_path
+rt.sleep = sleep
+if caller_path then
+	assert(uv.os_setenv("PATH", caller_path))
+else
+	assert(uv.os_unsetenv("PATH"))
+end
 if not cleaned then
 	error(
 		(ok and "" or err .. "\n")

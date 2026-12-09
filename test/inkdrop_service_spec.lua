@@ -1,6 +1,8 @@
+local codec = require("orc.codec")
 local runtime = require("orc.runtime")
 local service = require("orc.inkdrop_service")
-local uv = vim.uv
+local util = require("orc.util")
+local uv = require("luv")
 local LABEL = "io.crafts69guy.orc.inkdrop-mcp"
 
 local function fake()
@@ -24,7 +26,7 @@ local function fake()
 		rt.encode({ name = "@inkdropapp/mcp-server", version = "1.10.0" })
 	)
 	rt.exec = function(argv, opts)
-		state.calls[#state.calls + 1] = { argv = vim.deepcopy(argv), opts = vim.deepcopy(opts) }
+		state.calls[#state.calls + 1] = { argv = util.deepcopy(argv), opts = util.deepcopy(opts) }
 		local result = { code = 0, stdout = "", stderr = "", signal = 0 }
 		if argv[1] == "uname" then
 			if state.uname_error then
@@ -69,7 +71,7 @@ local function fake()
 					result = {
 						serverInfo = { name = "Inkdrop", version = "1.3.0" },
 						protocolVersion = "2025-11-25",
-						capabilities = { tools = vim.empty_dict() },
+						capabilities = { tools = codec.empty_object() },
 					},
 				}
 			elseif message and message.method == "tools/list" then
@@ -137,7 +139,7 @@ local function install(rt, state, extra)
 		"--port",
 		"49199",
 	}
-	vim.list_extend(args, extra or {})
+	util.list_extend(args, extra or {})
 	return run(rt, state, args)
 end
 
@@ -162,11 +164,11 @@ Test.test(
 		Test.eq(config.mode, "inherit")
 		Test.eq(config.url, "http://127.0.0.1:49199/servers/inkdrop/mcp")
 		local backend = rt.decode((assert(rt.read(paths.backend))))
-		Test.eq(vim.tbl_keys(backend.mcpServers), { "inkdrop" })
+		Test.eq(util.tbl_keys(backend.mcpServers), { "inkdrop" })
 		Test.eq(backend.mcpServers.inkdrop.command, state.node)
 		Test.eq(backend.mcpServers.inkdrop.args, { state.backend })
 		Test.eq(backend.mcpServers.inkdrop.env.INKDROP_LOCAL_PASSWORD, "fixture-secret<&")
-		Test.eq(vim.tbl_count(backend.mcpServers.inkdrop.env), 3)
+		Test.eq(util.tbl_count(backend.mcpServers.inkdrop.env), 3)
 		for _, path in ipairs({ paths.config, paths.backend, paths.log, paths.plist }) do
 			Test.eq(uv.fs_stat(path).mode % 512, 384)
 		end
@@ -227,7 +229,7 @@ Test.test(
 		state.version = "mcp-proxy 0.13.30"
 		assert_error(install(rt, state), "0.13.3 is required")
 		state.version = "mcp-proxy 0.13.3"
-		local manifest = vim.fs.dirname(vim.fs.dirname(state.backend)) .. "/package.json"
+		local manifest = util.fs.dirname(util.fs.dirname(state.backend)) .. "/package.json"
 		for _, version in ipairs({ "1.9.0", "2.0.0" }) do
 			rt.write(manifest, rt.encode({ name = "@inkdropapp/mcp-server", version = version }))
 			assert_error(install(rt, state), "1.10.0 is required")
@@ -379,7 +381,7 @@ Test.test(
 				true
 			)
 		)
-		vim.list_extend(args, { "--apply" })
+		util.list_extend(args, { "--apply" })
 		Test.eq(run(rt, state, args).code, 0)
 		Test.eq(rt.read(file), state.staged)
 		for _, name in ipairs(rt.list(state.paths.backups)) do
@@ -442,7 +444,7 @@ Test.test(
 			return run(
 				rt,
 				state,
-				vim.list_extend({ name }, vim.list_extend(vim.deepcopy(args), extra or {}))
+				util.list_extend({ name }, util.list_extend(util.deepcopy(args), extra or {}))
 			)
 		end
 		Test.eq(command("migrate", { "--apply" }).code, 0)
@@ -684,10 +686,10 @@ Test.test(
 		rt.remove(state.node)
 		assert_error(install(rt, state), "dependency is missing")
 		rt, state = fake()
-		rt.remove(vim.fs.dirname(vim.fs.dirname(state.backend)) .. "/package.json")
+		rt.remove(util.fs.dirname(util.fs.dirname(state.backend)) .. "/package.json")
 		assert_error(install(rt, state), "cannot inspect Inkdrop package")
 		rt.write(
-			vim.fs.dirname(vim.fs.dirname(state.backend)) .. "/package.json",
+			util.fs.dirname(util.fs.dirname(state.backend)) .. "/package.json",
 			'{"name":"other","version":"1.10.0"}'
 		)
 		assert_error(install(rt, state), "1.10.0 is required")
@@ -714,7 +716,7 @@ Test.test("inkdrop_service installed metadata and missing private files fail clo
 		{ service = {} },
 		{ url = "http://remote.invalid:49199/servers/inkdrop/mcp" },
 	}) do
-		local doc = vim.tbl_extend("force", {}, original, update)
+		local doc = util.tbl_extend("force", {}, original, update)
 		rt.write(state.paths.config, rt.encode(doc))
 		Test.eq(run(rt, state, { "status" }).code, 1)
 	end
@@ -726,8 +728,8 @@ Test.test("inkdrop_service installed metadata and missing private files fail clo
 		{ label = "foreign" },
 		{ uid = uv.getuid() + 1 },
 	}) do
-		local doc = vim.deepcopy(original)
-		doc.service = vim.tbl_extend("force", doc.service, update)
+		local doc = util.deepcopy(original)
+		doc.service = util.tbl_extend("force", doc.service, update)
 		rt.write(state.paths.config, rt.encode(doc))
 		Test.eq(run(rt, state, { "status" }).code, 1)
 	end
@@ -812,7 +814,7 @@ Test.test("inkdrop_service receipt identity and provider ownership protect rollb
 		{ file = "/foreign" },
 		{ backup = "/foreign" },
 	}) do
-		rt.write(receipt, rt.encode(vim.tbl_extend("force", {}, original, update)))
+		rt.write(receipt, rt.encode(util.tbl_extend("force", {}, original, update)))
 		assert_error(
 			run(rt, state, { "rollback", "--provider", "claude", "--file", file }),
 			"receipt identity mismatch"
@@ -861,7 +863,7 @@ Test.test(
 			"claude",
 			rt.encode({
 				mcpServers = {
-					inkdrop = { headers = vim.NIL, headersHelper = "", oauth = vim.empty_dict() },
+					inkdrop = { headers = codec.null, headersHelper = "", oauth = codec.empty_object() },
 				},
 			})
 		)
@@ -905,7 +907,7 @@ Test.test("inkdrop_service owner metadata and validation error objects remain re
 	Test.replace(uv, "fs_lstat", function(path)
 		local stat, err = original_lstat(path)
 		if stat and path == state.paths.config then
-			stat = vim.deepcopy(stat)
+			stat = util.deepcopy(stat)
 			stat.uid = uv.getuid() + 1
 		end
 		return stat, err

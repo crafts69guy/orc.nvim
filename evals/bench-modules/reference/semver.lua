@@ -1,3 +1,4 @@
+local util = require("orc.util")
 local M = {}
 local function fail()
 	error({ kind = "TypeError", message = "invalid semantic version" }, 0)
@@ -6,7 +7,7 @@ local function numeric(text)
 	return text:match("^[0-9]+$") ~= nil
 end
 local function identifiers(text, prerelease)
-	local result = vim.split(text, ".", { plain = true })
+	local result = util.split(text, ".", { plain = true })
 	for _, part in ipairs(result) do
 		if
 			not part:match("^[0-9A-Za-z-]+$")

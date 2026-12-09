@@ -1,3 +1,5 @@
+local util = require("orc.util")
+local uv = require("luv")
 local M = {}
 local parse = require("orc.args").parse
 M.usage =
@@ -9,14 +11,14 @@ end
 
 local function checked(result)
 	assert(result.code == 0, result.stderr ~= "" and result.stderr or result.stdout)
-	return vim.trim(result.stdout)
+	return util.trim(result.stdout)
 end
 
 -- Git quotes non-ASCII and unusual paths unless -z; quoted names never match as pathspecs.
 local function names(rt, cwd, ...)
 	local result = git(rt, cwd, ...)
 	checked(result)
-	return vim.split(result.stdout, "\0", { trimempty = true })
+	return util.split(result.stdout, "\0", { trimempty = true })
 end
 
 ---Absolute shared git directory; nil outside Git.
@@ -25,10 +27,10 @@ end
 ---@return string?
 function M.common(rt, cwd)
 	local result = git(rt, cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if result.code ~= 0 or vim.trim(result.stdout) == "" then
+	if result.code ~= 0 or util.trim(result.stdout) == "" then
 		return nil
 	end
-	return vim.trim(result.stdout)
+	return util.trim(result.stdout)
 end
 
 ---Main checkout containing shared .scratch and .orc state; nil outside Git.
@@ -37,7 +39,7 @@ end
 ---@return string?
 function M.root(rt, cwd)
 	local common = M.common(rt, cwd)
-	return common and vim.fs.dirname(common)
+	return common and util.fs.dirname(common)
 end
 
 ---The current checkout's own top-level directory, including in linked worktrees.
@@ -46,7 +48,7 @@ end
 ---@return string?
 function M.checkout(rt, cwd)
 	local result = git(rt, cwd, "rev-parse", "--show-toplevel")
-	return result.code == 0 and vim.trim(result.stdout) or nil
+	return result.code == 0 and util.trim(result.stdout) or nil
 end
 
 ---Canonical branch for one independent task.
@@ -115,9 +117,9 @@ function M.session(rt, branch, base, yes, cwd)
 	end
 	command[#command + 1] = branch
 	if base and not exists then
-		vim.list_extend(command, { "--base", base })
+		util.list_extend(command, { "--base", base })
 	end
-	vim.list_extend(command, { "--no-cd", "--format=json" })
+	util.list_extend(command, { "--no-cd", "--format=json" })
 	if yes then
 		command[#command + 1] = "--yes"
 	end
@@ -128,7 +130,7 @@ end
 
 -- Squashing or removing under a writing worker would capture or delete half-written files.
 local function settled(rt, path)
-	local real = vim.uv.fs_realpath(path) or path
+	local real = uv.fs_realpath(path) or path
 	for _, worker in ipairs(require("orc.workers").collect(rt)) do
 		if worker.path == real and (worker.state == "working" or worker.state == "blocked") then
 			error(
@@ -198,7 +200,7 @@ local function preflight(rt, path, base, task)
 	if preflight.code == 1 then
 		-- -z output: tree OID, conflicted names, then an empty field before the messages.
 		local files = {}
-		for index, name in ipairs(vim.split(preflight.stdout, "\0")) do
+		for index, name in ipairs(util.split(preflight.stdout, "\0")) do
 			if name == "" then
 				break
 			elseif index > 1 then
@@ -242,7 +244,7 @@ function M.merge(rt, base, task, message, yes)
 	local done = { status = "merged", base = base, task = task, commit = commit }
 	local removed = rt.exec(options({ "wt", "remove", branch, "--foreground", "-D" }, yes))
 	if removed.code ~= 0 then
-		done.warning = "worktree remains: " .. vim.trim(removed.stderr)
+		done.warning = "worktree remains: " .. util.trim(removed.stderr)
 	elseif rt.exists(path) then
 		local cleaned, err = pcall(rt.rmdir, path)
 		if not cleaned then
@@ -274,10 +276,10 @@ function M.apply(rt, base, task, message)
 	local previous = git(rt, rt.cwd, "rev-parse", "--verify", "--quiet", ref .. "^{commit}")
 	local diverged = {}
 	if previous.code == 0 then
-		local last = vim.trim(previous.stdout)
+		local last = util.trim(previous.stdout)
 		local changed = names(rt, rt.cwd, "diff", "-z", "--name-only", "--no-renames", last, head)
 		local compare = { "diff", "-z", "--name-only", "--no-renames", last, "--" }
-		vim.list_extend(compare, #changed > 0 and changed or files)
+		util.list_extend(compare, #changed > 0 and changed or files)
 		diverged = names(rt, rt.cwd, unpack(compare))
 		-- These files still hold exactly the last apply, so only the fix-round delta lands.
 		if #diverged == 0 then
@@ -286,7 +288,7 @@ function M.apply(rt, base, task, message)
 			assert(patch.code == 0, patch.stderr)
 			checked(rt.exec({ "git", "apply", "--binary" }, { cwd = rt.cwd, stdin = patch.stdout }))
 			local add = { "add", "-A", "--" }
-			vim.list_extend(add, changed)
+			util.list_extend(add, changed)
 			checked(git(rt, rt.cwd, unpack(add)))
 			checked(git(rt, rt.cwd, "update-ref", ref, head))
 			return { status = "applied", base = base, task = task, files = changed, incremental = true },
@@ -306,8 +308,8 @@ function M.apply(rt, base, task, message)
 	end
 	if #overlap > 0 then
 		-- After an earlier apply, name only the files edited since then, not the applied ones.
-		local edited = vim.tbl_filter(function(file)
-			return vim.tbl_contains(diverged, file)
+		local edited = util.tbl_filter(function(file)
+			return util.tbl_contains(diverged, file)
 		end, overlap)
 		return { status = "conflict", task = task, files = #edited > 0 and edited or overlap }, 2
 	end

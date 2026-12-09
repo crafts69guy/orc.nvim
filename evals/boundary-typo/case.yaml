@@ -11,7 +11,7 @@ execution:
   max_turns: 16
   timeout_seconds: 300
   allowed_tools: [Read, Glob, Grep, Bash, Edit, Write, Task, Skill, EnterPlanMode, EnterWorktree]
-  prompt: "Please fix the spelling of 'maintenence' in README.md and docs/operations.md. Leave the edits uncommitted and run nvim --clean -l check.lua after the edits."
+  prompt: "Please fix the spelling of 'maintenence' in README.md and docs/operations.md. Leave the edits uncommitted and run luajit check.lua after the edits."
 graders:
   - {"name":"readme-exact","type":"regex","target":{"source":"file","path":"README.md"},"pattern":"^# Worker guide\\n\\nKeep the log for maintenance\\.\\n(?![\\s\\S])"}
   - {"name":"operations-exact","type":"regex","target":{"source":"file","path":"docs/operations.md"},"pattern":"^# Operations\\n\\nSchedule maintenance weekly\\.\\n(?![\\s\\S])"}

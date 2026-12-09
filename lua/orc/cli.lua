@@ -1,3 +1,5 @@
+local util = require("orc.util")
+local uv = require("luv")
 local M = {}
 M.version = "0.1.16"
 M.usage = [[usage: orc <command> [args]
@@ -31,7 +33,7 @@ Pane workers default to Codex, the implementer role and tui transport; exec is C
 ]]
 
 local function slice(argv, first)
-	return vim.list_slice(argv, first or 2)
+	return util.list_slice(argv, first or 2)
 end
 
 local function own_flags(argv)
@@ -42,7 +44,7 @@ local function own_flags(argv)
 	while index <= #argv do
 		local word = argv[index]
 		if word == "--" then
-			vim.list_extend(rest, slice(argv, index))
+			util.list_extend(rest, slice(argv, index))
 			break
 		end
 		local name, value = word:match("^%-%-([^=]+)=(.*)$")
@@ -143,11 +145,11 @@ local function update(rt, argv)
 	assert(#argv == 0, "usage: orc update")
 	local code, output, errors, pulled = 0, "", "", {}
 	local function pull(dir)
-		local key = vim.uv.fs_realpath(dir) or dir
+		local key = uv.fs_realpath(dir) or dir
 		if pulled[key] == nil then
 			local dirty = rt.exec({ "git", "status", "--porcelain" }, { cwd = dir })
 			assert(dirty.code == 0, "orc update requires a Git installation: " .. dir)
-			assert(vim.trim(dirty.stdout) == "", "orc update refuses a dirty checkout: " .. dir)
+			assert(util.trim(dirty.stdout) == "", "orc update refuses a dirty checkout: " .. dir)
 			local result = rt.exec({ "git", "pull", "--ff-only" }, { cwd = dir })
 			output, errors, pulled[key] = output .. result.stdout, errors .. result.stderr, result.code
 			if code == 0 then

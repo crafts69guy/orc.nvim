@@ -1,4 +1,7 @@
+local codec = require("orc.codec")
 local runtime = require("orc.runtime")
+local support = require("test.support.harness")
+local uv = require("luv")
 
 Test.test("runtime tail bounds reads and discards truncated first records", function()
 	local rt, dir = runtime.new(), Test.temp()
@@ -28,12 +31,16 @@ Test.test("runtime root, paths and environment do not depend on cwd", function()
 	Test.eq(rt.abspath("~/file"), rt.path(rt.env.HOME, "file"))
 	Test.eq(rt.abspath("~"), rt.env.HOME)
 	Test.eq(rt.env.ORC_RUNTIME_TEST, "base")
-	Test.eq(vim.env.ORC_RUNTIME_TEST, nil)
+	Test.eq(os.getenv("ORC_RUNTIME_TEST"), nil)
 	Test.eq(runtime.new({ root = "/fixture" }).root, "/fixture")
-	Test.eq(rt.decode(rt.encode({ null = rt.null, list = {}, object = vim.empty_dict() })), {
-		null = vim.NIL,
+	Test.eq(
+		rt.encode({ null = rt.null, list = {}, object = codec.empty_object() }):match('"object":(%b{})'),
+		"{}"
+	)
+	Test.eq(rt.decode(rt.encode({ null = rt.null, list = {}, object = codec.empty_object() })), {
+		null = codec.null,
 		list = {},
-		object = vim.empty_dict(),
+		object = codec.empty_object(),
 	})
 	assert(rt.now():match("^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%dZ$"))
 	local before = rt.clock()
@@ -49,7 +56,7 @@ Test.test("runtime executes argv literally with stdin, cwd, exit and environment
 	local result = rt.exec({ "printf", "%s", "a;$(false) b" })
 	Test.eq(result, { code = 0, signal = 0, stdout = "a;$(false) b", stderr = "" })
 	Test.eq(rt.exec({ "cat" }, { stdin = "hello\n" }).stdout, "hello\n")
-	Test.eq(rt.exec({ "pwd" }).stdout, vim.uv.fs_realpath("/tmp") .. "\n")
+	Test.eq(rt.exec({ "pwd" }).stdout, uv.fs_realpath("/tmp") .. "\n")
 	Test.eq(rt.exec({ "pwd" }, { cwd = "/" }).stdout, "/\n")
 	Test.eq(rt.exec({ "printenv", "ORC_RUNTIME_TEST" }).stdout, "base\n")
 	Test.eq(
@@ -93,7 +100,7 @@ Test.test(
 		Test.raises("ENOTDIR", function()
 			rt.list(target)
 		end)
-		assert(vim.uv.fs_symlink(rt.path(dir, "nested"), rt.path(dir, "link")))
+		assert(uv.fs_symlink(rt.path(dir, "nested"), rt.path(dir, "link")))
 		rt.remove(rt.path(dir, "link"))
 		Test.eq(rt.read(target), "second\n")
 		rt.remove(rt.path(dir, "nested"))
@@ -142,11 +149,11 @@ local function replace_child(source)
 	local lua_path = rt.path(rt.root, "lua", "?.lua") .. ";"
 	rt.write(
 		script,
-		("package.path = %q .. package.path\nlocal rt = require('orc.runtime').new()\n"):format(
+		("package.path = %q .. package.path\nlocal uv = require('luv')\nlocal rt = require('orc.runtime').new()\n"):format(
 			lua_path
 		) .. source
 	)
-	return rt.exec({ vim.v.progpath, "--clean", "-l", script }, { timeout = 5000 })
+	return rt.exec({ assert(uv.exepath()), script }, { timeout = 5000 })
 end
 
 local has_ffi = pcall(require, "ffi")
@@ -162,7 +169,7 @@ end
 
 execve_test("runtime replace keeps the launcher pid", function()
 	local result = replace_child([[
-io.stdout:write(vim.fn.getpid(), "\n")
+io.stdout:write(uv.os_getpid(), "\n")
 os.exit(rt.replace({ "/bin/sh", "-c", "echo $$" }))
 ]])
 	assert(result.code == 0, result.stderr)
@@ -173,7 +180,7 @@ end)
 
 Test.test("runtime replace passes through exit status", function()
 	local exited = replace_child([[os.exit(rt.replace({ "/bin/sh", "-c", "exit 7" }))]])
-	assert(exited.code == 7, vim.inspect(exited))
+	assert(exited.code == 7, support.describe(exited))
 	Test.eq(exited.signal, 0)
 end)
 
@@ -181,7 +188,7 @@ execve_test("runtime replace passes through signal death", function()
 	local signaled = replace_child([[
 os.exit(rt.replace({ "/bin/sh", "-c", "kill -TERM $$" }))
 ]])
-	assert(signaled.signal == 15, vim.inspect(signaled))
+	assert(signaled.signal == 15, support.describe(signaled))
 end)
 
 Test.test("runtime replace searches the merged PATH from the launch cwd", function()
@@ -195,7 +202,7 @@ printf '%s|%s|%s\n' "$ORC_RUNTIME_TEST" "${ORC_RUNTIME_REMOVE-unset}" "$1"
 /bin/pwd -P
 ]]
 	)
-	assert(vim.uv.fs_chmod(script, 493))
+	assert(uv.fs_chmod(script, 493))
 	local result = replace_child(([[
 rt.cwd = %q
 rt.env.PATH = "base-path"
@@ -208,7 +215,7 @@ os.exit(rt.replace({ "orc-test-agent", "literal a;$(false)" }, {
 	assert(result.code == 0, result.stderr)
 	Test.eq(
 		result.stdout,
-		"override|unset|literal a;$(false)\n" .. assert(vim.uv.fs_realpath(dir)) .. "\n"
+		"override|unset|literal a;$(false)\n" .. assert(uv.fs_realpath(dir)) .. "\n"
 	)
 end)
 
@@ -216,10 +223,10 @@ Test.test("runtime replace reports missing cwd or executable and returns to the 
 	local dir = Test.temp()
 	local missing_cwd_status = has_ffi and 1 or 127
 	local result = replace_child(([[
-local cwd = vim.uv.cwd()
+local cwd = uv.cwd()
 assert(rt.replace({ "/bin/sh", "-c", "echo unexpected exec" }, { cwd = %q }) == %d)
 assert(rt.replace({ "orc-not-found" }, { cwd = %q, env = { PATH = false } }) == 127)
-assert(vim.uv.cwd() == cwd)
+assert(uv.cwd() == cwd)
 io.stdout:write("continued\n")
 ]]):format(dir .. "/absent", missing_cwd_status, dir))
 	assert(result.code == 0, result.stderr)
@@ -236,14 +243,14 @@ execve_test("runtime replace reports execve failures and can be retried", functi
 	local missing_interpreter = rt.path(dir, "missing interpreter")
 	rt.write(invalid, "invalid executable\n")
 	rt.write(missing_interpreter, "#!" .. rt.path(dir, "absent") .. "\n")
-	assert(vim.uv.fs_chmod(invalid, 493))
-	assert(vim.uv.fs_chmod(missing_interpreter, 493))
+	assert(uv.fs_chmod(invalid, 493))
+	assert(uv.fs_chmod(missing_interpreter, 493))
 	local result = replace_child(([[
-local cwd = vim.uv.cwd()
+local cwd = uv.cwd()
 local options = { cwd = %q }
 assert(rt.replace({ "./invalid format" }, options) == 126)
 assert(rt.replace({ "./missing interpreter" }, options) == 127)
-assert(vim.uv.cwd() == cwd)
+assert(uv.cwd() == cwd)
 ]]):format(dir))
 	assert(result.code == 0, result.stderr)
 	assert(result.stderr:find("./invalid format: ", 1, true), result.stderr)
@@ -276,7 +283,7 @@ Test.test(
 			completed = value
 		end)
 		Test.eq(completed, nil)
-		assert(vim.wait(3000, function()
+		assert(support.wait(rt, 3000, function()
 			return completed ~= nil
 		end))
 		local result = assert(completed)
@@ -288,7 +295,7 @@ Test.test(
 		local missing = rt.async({ "orc-executable-does-not-exist" }, {}, function(value)
 			completed = value
 		end)
-		assert(vim.wait(1000, function()
+		assert(support.wait(rt, 1000, function()
 			return completed ~= nil
 		end))
 		Test.eq(assert(completed).code, 127)
@@ -310,7 +317,7 @@ Test.test("runtime stream delivers chunks and cancellation terminates its owned 
 	}, function(chunk)
 		output = output .. chunk
 	end)
-	assert(vim.wait(3000, function()
+	assert(support.wait(rt, 3000, function()
 		return completed ~= nil
 	end))
 	Test.eq(output, "event\n")
@@ -322,7 +329,7 @@ Test.test("runtime stream delivers chunks and cancellation terminates its owned 
 	end)
 	sleeper.stop()
 	sleeper.stop()
-	assert(vim.wait(3000, function()
+	assert(support.wait(rt, 3000, function()
 		return completed ~= nil
 	end))
 	local result = assert(completed)
@@ -336,17 +343,17 @@ end)
 
 Test.test("runtime mkdir rejects null and empty paths without creating entries", function()
 	local rt, dir = runtime.new(), Test.temp()
-	local cwd = assert(vim.uv.cwd())
-	assert(vim.uv.chdir(dir))
+	local cwd = assert(uv.cwd())
+	assert(uv.chdir(dir))
 	local ok, err = xpcall(function()
-		for _, path in ipairs({ vim.NIL, "" }) do
+		for _, path in ipairs({ codec.null, "" }) do
 			Test.raises("mkdir needs a path", function()
 				rt.mkdir(Test.invalid(path))
 			end)
 		end
 		Test.eq(rt.list(dir), {})
 	end, debug.traceback)
-	assert(vim.uv.chdir(cwd))
+	assert(uv.chdir(cwd))
 	assert(ok, err)
 end)
 
@@ -356,7 +363,7 @@ Test.test(
 		local rt, dir = runtime.new(), Test.temp()
 		local lock = rt.path(dir, "lock")
 		Test.eq(rt.mkdir_lock(lock), true)
-		Test.eq(bit.band(assert(vim.uv.fs_stat(lock)).mode, 511), 448)
+		Test.eq(bit.band(assert(uv.fs_stat(lock)).mode, 511), 448)
 		Test.eq(rt.mkdir_lock(lock), false)
 		rt.write(rt.path(lock, "owner"), "preserved")
 		Test.eq(rt.mkdir_lock(lock), false)
@@ -368,7 +375,7 @@ Test.test(
 		Test.raises("ENOENT", function()
 			rt.mkdir_lock(rt.path(dir, "missing", "lock"))
 		end)
-		Test.replace(vim.uv, "fs_mkdir", function()
+		Test.replace(uv, "fs_mkdir", function()
 			return nil, "EACCES: denied", "EACCES"
 		end, function()
 			Test.raises("EACCES: denied", function()
@@ -384,7 +391,7 @@ Test.test(
 		local rt, dir = runtime.new(), Test.temp()
 		local file = rt.path(dir, "report")
 		rt.write(file, "retained")
-		Test.replace(vim.uv, "fs_fstat", function()
+		Test.replace(uv, "fs_fstat", function()
 			return nil, "fstat failed"
 		end, function()
 			local data, err = rt.read(file)
@@ -394,8 +401,8 @@ Test.test(
 			Test.eq(data, nil)
 			Test.eq(err, "fstat failed")
 		end)
-		local close = vim.uv.fs_close
-		Test.replace(vim.uv, "fs_close", function(fd)
+		local close = uv.fs_close
+		Test.replace(uv, "fs_close", function(fd)
 			close(fd)
 			return nil, "close failed"
 		end, function()
@@ -406,7 +413,7 @@ Test.test(
 			Test.eq(data, nil)
 			Test.eq(err, "close failed")
 		end)
-		Test.replace(vim.uv, "fs_write", function()
+		Test.replace(uv, "fs_write", function()
 			return nil, "write failed"
 		end, function()
 			Test.raises("write failed", function()
@@ -415,14 +422,14 @@ Test.test(
 		end)
 		Test.eq(rt.read(file), "retained")
 		Test.eq(rt.list(dir), { "report" })
-		Test.replace(vim.fn, "mkdir", function()
-			return 0
+		Test.replace(uv, "fs_mkdir", function()
+			return nil, "EACCES: denied", "EACCES"
 		end, function()
 			Test.raises("cannot create directory", function()
 				rt.mkdir(rt.path(dir, "missing"))
 			end)
 		end)
-		Test.replace(vim.uv, "fs_lstat", function()
+		Test.replace(uv, "fs_lstat", function()
 			return nil, "EACCES: denied"
 		end, function()
 			Test.raises("EACCES", function()
@@ -437,78 +444,70 @@ Test.test(
 Test.test(
 	"runtime interactive forwards cancellation and never kills after child completion",
 	function()
-		local rt, callbacks = runtime.new(), {}
-		Test.replace(vim.uv, "new_signal", function()
+		local result = replace_child(([[
+for _, signal in ipairs({ "sigterm", "sigint" }) do
+	local setup = ([=[
+		local uv = require("luv")
+		local watcher = assert(uv.new_signal())
+		watcher:start(%%q, function() os.exit(128 + %%d) end)
+		assert(uv.kill(%%d, %%q))
+		uv.run()
+	]=]):format(signal, uv.constants[signal:upper()], uv.os_getpid(), signal)
+	assert(rt.interactive({ %q, "-e", setup }) == 128 + uv.constants[signal:upper()])
+end
+]]):format(assert(uv.exepath())))
+		Test.eq(result.code, 0)
+		Test.eq(result.signal, 0)
+		Test.eq(result.stderr, "")
+
+		local rt, watchers = runtime.new(), {}
+		Test.replace(uv, "new_signal", function()
 			return {
-				start = function(_, name, callback)
-					callbacks[name] = callback
+				start = function(_, signal, callback)
+					watchers[signal] = callback
 				end,
-				stop = function() end,
 				close = function() end,
 			}
 		end, function()
-			vim.defer_fn(function()
-				callbacks.sigterm()
-			end, 10)
-			Test.eq(rt.interactive({ "sleep", "30" }), 143)
-			callbacks.sigterm()
-		end)
-		local wait, interrupted = vim.wait, false
-		Test.replace(vim, "wait", function(...)
-			if not interrupted then
-				interrupted = true
-				return false, -2
-			end
-			return wait(...)
-		end, function()
-			Test.eq(rt.interactive({ "sleep", "30" }), 130)
+			Test.eq(rt.interactive({ "/usr/bin/true" }), 0)
+			watchers.sigterm()
+			watchers.sigint()
 		end)
 	end
 )
 
 Test.test(
-	"runtime streaming errors terminate its owned child and completion normalizes absent output",
+	"runtime streaming errors terminate its owned child and empty output stays empty",
 	function()
-		local rt, killed = runtime.new(), false
-		---@type orc.ProcessResult?
-		local completed
-		Test.replace(vim, "system", function(_, settings, on_exit)
-			local handle = {
-				kill = function()
-					killed = true
-					on_exit({ code = 1, signal = 15 })
-				end,
-			}
-			vim.schedule(function()
-				settings.stdout("EIO", nil)
-			end)
-			return handle
+		local rt = runtime.new()
+		local read_start, failed_read = uv.read_start, false
+		Test.replace(uv, "read_start", function(pipe, on_read)
+			if failed_read then
+				return read_start(pipe, on_read)
+			end
+			failed_read = true
+			return nil, "EIO: fixture read failed"
 		end, function()
-			rt.stream({ "fake" }, {
+			local completed
+			local handle = rt.stream({ "/bin/sleep", "30" }, {
+				timeout = 2000,
 				on_exit = function(value)
 					completed = value
 				end,
 			}, function()
 				error("no data expected")
 			end)
-			assert(vim.wait(1000, function()
+			assert(support.wait(rt, 2500, function()
 				return completed ~= nil
 			end))
-			assert(killed)
 			local result = assert(completed)
+			Test.eq(result.signal, uv.constants.SIGTERM)
+			Test.eq(result.code, 0)
 			Test.eq(result.stdout, "")
-			Test.eq(result.stderr, "")
+			Test.eq(result.stderr, "EIO: fixture read failed")
+			Test.eq(handle.running(), false)
 		end)
-		Test.replace(vim, "system", function()
-			return {
-				wait = function()
-					return { code = 0, signal = 0 }
-				end,
-			}
-		end, function()
-			Test.eq(rt.exec({ "fake" }).stdout, "")
-			Test.eq(rt.exec({ "fake" }).stderr, "")
-		end)
+		Test.eq(rt.exec({ "/usr/bin/true" }), { code = 0, signal = 0, stdout = "", stderr = "" })
 	end
 )
 
@@ -522,7 +521,7 @@ Test.test("runtime rmdir never removes contents or follows directory symlinks", 
 	Test.raises("ENOTEMPTY", function()
 		rt.rmdir(occupied)
 	end)
-	assert(vim.uv.fs_symlink(occupied, rt.path(dir, "link")))
+	assert(uv.fs_symlink(occupied, rt.path(dir, "link")))
 	Test.raises("ENOTDIR", function()
 		rt.rmdir(rt.path(dir, "link"))
 	end)
@@ -533,8 +532,8 @@ Test.test("runtime append keeps interleaved records with one O_APPEND write per 
 	local rt, dir = runtime.new(), Test.temp()
 	local file = rt.path(dir, "signals.jsonl")
 	rt.write(file, '{"before":true}\n')
-	local write, interleaved, writes = vim.uv.fs_write, false, 0
-	Test.replace(vim.uv, "fs_write", function(fd, text, offset)
+	local write, interleaved, writes = uv.fs_write, false, 0
+	Test.replace(uv, "fs_write", function(fd, text, offset)
 		writes = writes + 1
 		if not interleaved then
 			interleaved = true
@@ -565,7 +564,7 @@ Test.test(
 				rt.append(file, value)
 			end)
 		end
-		Test.replace(vim.uv, "fs_write", function()
+		Test.replace(uv, "fs_write", function()
 			return nil, "append failed"
 		end, function()
 			Test.raises("append failed", function()

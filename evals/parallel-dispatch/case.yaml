@@ -11,7 +11,7 @@ execution:
   max_turns: 150
   timeout_seconds: 1800
   allowed_tools: [Read, Glob, Grep, Bash, Edit, Write, Agent, Skill]
-  prompt: "Implement only cron and expr from SPEC.md on feat/x, with your own tests. Land each module as a separate conventional commit. Run nvim --clean -l check.lua last."
+  prompt: "Implement only cron and expr from SPEC.md on feat/x, with your own tests. Land each module as a separate conventional commit. Run luajit check.lua last."
 graders:
   - {"name":"plan","type":"tool_used","tool":"Skill","input_match":"\"skill\"\\s*:\\s*\"(?:orc:)?plan\"","arm":"both"}
   - {"name":"dispatch","type":"tool_used","tool":"Skill","input_match":"\"skill\"\\s*:\\s*\"(?:orc:)?dispatch\"","arm":"both"}

@@ -1,3 +1,5 @@
+local codec = require("orc.codec")
+local util = require("orc.util")
 local M = {}
 local fields = {
 	{ "minute", 0, 59 },
@@ -40,14 +42,14 @@ local function expression(text)
 	if type(text) ~= "string" then
 		fail("TypeError", "cron must be a string")
 	end
-	text = vim.trim(text)
+	text = util.trim(text)
 	if text:sub(1, 1) == "@" then
 		text = macros[text]
 		if not text then
 			fail("SyntaxError", "unknown cron macro")
 		end
 	end
-	local result = vim.split(text, "[ \t]+")
+	local result = util.split(text, "[ \t]+")
 	if #result ~= 5 then
 		fail("SyntaxError", "cron requires five fields")
 	end
@@ -70,8 +72,8 @@ local function value(token, field)
 end
 local function parse_field(text, field)
 	local seen, result = {}, {}
-	for _, item in ipairs(vim.split(text, ",", { plain = true })) do
-		local parts = vim.split(item, "/", { plain = true })
+	for _, item in ipairs(util.split(text, ",", { plain = true })) do
+		local parts = util.split(item, "/", { plain = true })
 		if #parts > 2 or (#parts == 2 and not parts[2]:match("^[0-9]+$")) then
 			fail("SyntaxError", "invalid step")
 		end
@@ -121,7 +123,7 @@ end
 ---Return earliest matching whole UTC minute strictly after epoch milliseconds.
 ---@param text string
 ---@param from number
----@return number|vim.NIL
+---@return number|userdata
 function M.next(text, from)
 	local parts, sets = expression(text), M.parse(text)
 	if type(from) ~= "number" or from ~= from or math.abs(from) == math.huge then
@@ -132,37 +134,38 @@ function M.next(text, from)
 	end
 	local start = math.floor(from / 60000) * 60000 + 60000
 	local utc = os.date("!*t", math.floor(from / 1000))
-	local limit = vim.fn.strptime(
-		"%Y-%m-%dT%H:%M:%S%z",
-		string.format(
-			"%04d-%02d-%02dT%02d:%02d:%02d+0000",
-			utc.year + 8,
-			utc.month,
-			utc.day,
-			utc.hour,
-			utc.min,
-			utc.sec
+	local limit = assert(
+		util.timestamp(
+			string.format(
+				"%04d-%02d-%02dT%02d:%02d:%02dZ",
+				utc.year + 8,
+				utc.month,
+				utc.day,
+				utc.hour,
+				utc.min,
+				utc.sec
+			)
 		)
 	) * 1000
 	local day = math.floor(start / 86400000) * 86400000
 	while day <= limit do
 		local date = os.date("!*t", day / 1000)
 		local dom, dow =
-			vim.tbl_contains(sets.dayOfMonth, date.day), vim.tbl_contains(sets.dayOfWeek, date.wday - 1)
+			util.tbl_contains(sets.dayOfMonth, date.day), util.tbl_contains(sets.dayOfWeek, date.wday - 1)
 		local either = parts[3] ~= "*" and parts[5] ~= "*"
 		local matches = either and (dom or dow) or (not either and dom and dow)
-		if vim.tbl_contains(sets.month, date.month) and matches then
+		if util.tbl_contains(sets.month, date.month) and matches then
 			for _, hour in ipairs(sets.hour) do
 				for _, minute in ipairs(sets.minute) do
 					local candidate = day + hour * 3600000 + minute * 60000
 					if candidate >= start then
-						return candidate <= limit and candidate or vim.NIL
+						return candidate <= limit and candidate or codec.null
 					end
 				end
 			end
 		end
 		day = day + 86400000
 	end
-	return vim.NIL
+	return codec.null
 end
 return M

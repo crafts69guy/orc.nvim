@@ -10,7 +10,7 @@ release-pressure scenarios.
 Two benchmark sizes exercise four utilities and three parsers/evaluators.
 Lua specs intentionally replace
 JavaScript-specific representation with module tables, structured errors,
-UTC epoch milliseconds, Lua patterns and Neovim JSON sentinels.
+UTC epoch milliseconds, Lua patterns and Orc JSON sentinels.
 
 This is a new benchmark series: establish with/without-plugin baselines on these
 Lua tasks. Historical JavaScript time/cost deltas are not directly comparable.
@@ -129,7 +129,7 @@ and whether the edit remains uncommitted and `main` stays at its original tip.
 Offline check from a checkout containing commits `162c5d2` and `588bc8c`:
 
 ```fish
-nvim --clean -l evals/reviewer/check.lua --self-check
+luajit evals/reviewer/check.lua --self-check
 ```
 
 The `buggy` and `fixed` prompts share the pre-`162c5d2` parser as their diff base.
@@ -195,7 +195,7 @@ Set `review_claude_model`, `review_claude_cap` (USD per call), and
 ```fish
 set -l prompts_ready 1
 for variant in $review_variants
-    if not nvim --clean -l "$checker" prompt "$variant" > "$eval_dir/$variant.prompt"
+    if not luajit "$checker" prompt "$variant" > "$eval_dir/$variant.prompt"
         printf 'Failed to generate prompt for %s.\n' "$variant" >&2
         set prompts_ready 0
         break
@@ -224,7 +224,7 @@ if test "$prompts_ready" = 1; and cd "$eval_dir"
         for reviewer in claude codex
             test (cat "$reviewer-$variant.status") = 0; or continue
             printf '%s %s\n' "$variant" "$reviewer"
-            nvim --clean -l "$checker" grade "$grade_variant" "$reviewer-$variant.json"
+            luajit "$checker" grade "$grade_variant" "$reviewer-$variant.json"
         end
     end
 end
@@ -232,11 +232,14 @@ end
 
 ## Rex smoke
 
-Run the offline self-check with Neovim and Git on PATH:
+Run the offline self-check with LuaJIT and Git on PATH. For a separate
+LuaRocks tree, set `LUA_PATH` and `LUA_CPATH` for the smoke process using the
+[development recipe](../README.md#development). The smoke passes its effective
+Lua module paths to fake Codex in both transports.
 
 ```fish
-nvim --clean -l evals/rex-smoke.lua --self-check
-nvim --clean -l evals/rex-smoke.lua --self-check --transport tui
+luajit evals/rex-smoke.lua --self-check
+luajit evals/rex-smoke.lua --self-check --transport tui
 ```
 
 The TUI self-check runs fake Codex in a local PTY and exercises paste, Tab,
@@ -246,11 +249,14 @@ To exercise real Rex, run either command from this checkout in an existing
 local Rex terminal with `REX_BLOCK` set. The smoke uses `REX_SESSION` when set and
 queries `rex whoami --json` for the session otherwise. It requires an already
 running local Rex server and a compatible Rex CLI on PATH or in the app bundle.
-Run without a model account or paid eval budget:
+The live smoke also starts the Orc CLI in Rex. Install its dependencies in the
+LuaJIT system module paths or the worker's per-user LuaRocks tree as described
+in [runtime dependencies](../docs/runtime-dependencies.md). Run without a model
+account or paid eval budget:
 
 ```fish
-nvim --clean -l evals/rex-smoke.lua
-nvim --clean -l evals/rex-smoke.lua --transport tui
+luajit evals/rex-smoke.lua
+luajit evals/rex-smoke.lua --transport tui
 ```
 
 The smoke creates a private Git repository and checkout in the temp directory.
@@ -274,15 +280,19 @@ root and ownership record.
 ## Scaffold adapter
 
 All tracked fixture/check/runner/reference/hidden implementation is Lua.
-Claude Code 2.1.316 hardcodes `bash FILE` for `context.scaffold_script`, ignoring
-the file's shebang. Therefore invoke the suite through `orc eval`, which builds
-an ignored `.eval-plugin/` copy and generates one-line Bash **exec launchers**:
-they only launch the absolute Neovim executable with the copied Lua fixture.
-No fixture business logic is implemented in Bash, and source case files are unchanged.
-Direct `claude plugin eval` on unbuilt source cases is not supported by that harness.
+The scaffold tools use LuaJIT, `luv`, `lunajson`, OpenSSL's `libcrypto`, and Git.
+See the [runtime dependencies guide](../docs/runtime-dependencies.md) for setup.
+Claude Code 2.1.316 runs `context.scaffold_script` through Bash, so `orc eval`
+builds an ignored `.eval-plugin/` copy and points its cases at generated Bash
+launchers. Each launcher uses the host Orc process's absolute LuaJIT executable
+and resolved Lua and C module search paths to run the copied fixture.
+Generated `test/run.lua` and `check.lua` reuse those search paths and load Orc
+from the staged copy first. Keep the copy and its referenced dependency tree
+available while using the scaffold.
 
-Standalone Lua fixtures can still run in an empty directory:
-`nvim --clean -l /absolute/plugin/evals/inline-small/fixture.lua`.
+To run a source fixture directly, configure LuaJIT's module paths using the
+[development recipe](../README.md#development) and run
+`luajit /absolute/plugin/evals/inline-small/fixture.lua` in an empty directory.
 Fixtures require a completely empty target directory and refuse existing files,
 including Git metadata, before any write or Git command. The installed harness
 creates an empty `home/cwd` directory; its isolation Git metadata lives in the

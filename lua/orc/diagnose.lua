@@ -1,3 +1,6 @@
+local codec = require("orc.codec")
+local util = require("orc.util")
+local uv = require("luv")
 local M = {}
 local line_limit = 1024 * 1024
 
@@ -22,7 +25,7 @@ local empty_cost = {
 }
 
 local function new_cost()
-	return vim.tbl_extend("force", {}, empty_cost)
+	return util.tbl_extend("force", {}, empty_cost)
 end
 
 local function object(value)
@@ -35,22 +38,12 @@ local function decode(rt, text)
 end
 
 local function timestamp(value)
-	if type(value) ~= "string" then
-		return nil
-	end
-	local whole, fraction, offset = value:match("^(%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%d)(%.?%d*)(.*)$")
-	if not whole or not (offset == "Z" or offset:match("^[+-]%d%d:?%d%d$")) then
-		return nil
-	end
-	local seconds = vim.fn.strptime(
-		"%Y-%m-%dT%H:%M:%S%z",
-		whole .. (offset == "Z" and "+0000" or offset:gsub(":", ""))
-	)
-	return seconds ~= 0 and seconds + (tonumber(fraction) or 0) or nil
+	local seconds = util.timestamp(value)
+	return seconds and math.floor(seconds) ~= 0 and seconds or nil
 end
 
 local function scan_lines(rt, path, warnings, visit)
-	local stat = vim.uv.fs_stat(path)
+	local stat = uv.fs_stat(path)
 	local file = stat and stat.type == "file" and io.open(path, "rb")
 	if not file then
 		warnings[#warnings + 1] = "cannot read " .. path
@@ -167,17 +160,17 @@ end
 
 local function input_key(value)
 	if type(value) ~= "table" then
-		return vim.json.encode(value)
+		return codec.encode(value)
 	end
 	local parts = {}
-	local keys = vim.tbl_keys(value)
+	local keys = util.tbl_keys(value)
 	table.sort(keys)
 	for _, key in ipairs(keys) do
-		parts[#parts + 1] = vim.json.encode(key) .. ":" .. input_key(value[key])
+		parts[#parts + 1] = codec.encode(key) .. ":" .. input_key(value[key])
 	end
-	return (vim.islist(value) and "[" or "{")
+	return (codec.islist(value) and "[" or "{")
 		.. table.concat(parts, ",")
-		.. (vim.islist(value) and "]" or "}")
+		.. (codec.islist(value) and "]" or "}")
 end
 
 local function command_preview(command)
@@ -195,7 +188,7 @@ local function command_preview(command)
 		return ""
 	end
 	local first = command:match("^[^\r\n]*"):gsub("%c", " ")
-	return vim.fn.strcharpart(first, 0, 80)
+	return util.utf8_prefix(first, 80)
 end
 
 local function shell_command(name, input)
@@ -227,7 +220,7 @@ local function tool_call(state, line, id, name, input, command)
 		state.calls[id] = call
 	end
 	state.cost.toolCalls = state.cost.toolCalls + 1
-	local key = vim.fn.sha256(name .. "\0" .. input_key(input))
+	local key = codec.sha256(name .. "\0" .. input_key(input))
 	if state.seen[key] then
 		state.stumble("repeated-tool", line, tool_detail(call))
 	end
@@ -489,14 +482,14 @@ local function collect_worker(rt, root, path, record, result, window)
 	if times.first then
 		cost.wallSeconds = times.last - times.first
 	end
-	result.workers[#result.workers + 1] = vim.tbl_extend(
+	result.workers[#result.workers + 1] = util.tbl_extend(
 		"force",
 		cost,
 		{ task = task, role = role, kind = kind, level = level, model = model }
 	)
 	for _, group in ipairs({ { result.totals.byRole, role }, { result.totals.byModel, model } }) do
 		local totals, name = group[1], group[2]
-		local entry = totals[name] or vim.tbl_extend("force", new_cost(), { workers = 0 })
+		local entry = totals[name] or util.tbl_extend("force", new_cost(), { workers = 0 })
 		entry.workers = entry.workers + 1
 		add_cost(entry, cost)
 		totals[name] = entry
@@ -541,10 +534,14 @@ local function render(result)
 	for _, worker in ipairs(result.workers) do
 		row(worker.task, worker.role, worker.kind, worker.level, worker.model, worker)
 	end
-	for _, role in ipairs(vim.fn.sort(vim.tbl_keys(result.totals.byRole))) do
+	local roles = util.tbl_keys(result.totals.byRole)
+	table.sort(roles)
+	for _, role in ipairs(roles) do
 		row("Role total", role, "", "", "", result.totals.byRole[role])
 	end
-	for _, model in ipairs(vim.fn.sort(vim.tbl_keys(result.totals.byModel))) do
+	local models = util.tbl_keys(result.totals.byModel)
+	table.sort(models)
+	for _, model in ipairs(models) do
 		row("Model total", "", "", "", model, result.totals.byModel[model])
 	end
 	lines[#lines + 1] = "\nStumbles (" .. #result.stumbles .. ")"
@@ -589,7 +586,7 @@ function M.run(rt, argv)
 	end
 	if #result.workers == 0 then
 		local lines = { "orc diagnose: no worker records for feature " .. feature }
-		vim.list_extend(lines, result.warnings)
+		util.list_extend(lines, result.warnings)
 		return { code = 1, out = "", err = table.concat(lines, "\n") .. "\n" }
 	end
 	local signals = rt.path(root, ".orc", "signals.jsonl")

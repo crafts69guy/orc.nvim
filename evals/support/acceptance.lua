@@ -1,3 +1,4 @@
+local util = require("orc.util")
 local M = {}
 
 ---Run each hidden assertion independently, retaining structured per-case outcomes.
@@ -9,15 +10,15 @@ function M.run(api, suite)
 	local test = {}
 	function test.eq(actual, expected)
 		assert(
-			vim.deep_equal(actual, expected),
-			"expected " .. vim.inspect(expected) .. ", got " .. vim.inspect(actual)
+			util.deep_equal(actual, expected),
+			"expected " .. tostring(expected) .. ", got " .. tostring(actual)
 		)
 	end
 	function test.error(kind, fn, position)
 		local ok, err = pcall(fn)
 		assert(
 			not ok and type(err) == "table" and err.kind == kind,
-			"expected " .. kind .. ", got " .. vim.inspect(err)
+			"expected " .. kind .. ", got " .. tostring(err)
 		)
 		if position ~= nil then
 			test.eq(err.position, position)

@@ -1,6 +1,9 @@
 local cli = require("orc.cli")
+local codec = require("orc.codec")
 local providers = require("orc.providers")
 local runtime = require("orc.runtime")
+local util = require("orc.util")
+local uv = require("luv")
 
 local INKDROP_OFF = 'mcp_servers.inkdrop={enabled=false,url="http://127.0.0.1:9/"}'
 
@@ -120,8 +123,8 @@ Test.test("providers advertise injected context only for Codex with no caller ov
 		}, function()
 			for _, args in ipairs({ {}, { "--", "-c" } }) do
 				local plan = providers.plan(rt, { kind = "codex", role = "main", args = args })
-				Test.eq(plan.env.ORC_CODEX_CONTEXT_FINGERPRINT, vim.uv.os_getpid() .. ":current")
-				assert(vim.tbl_contains(plan.argv, 'developer_instructions="workflow context"'))
+				Test.eq(plan.env.ORC_CODEX_CONTEXT_FINGERPRINT, uv.os_getpid() .. ":current")
+				assert(util.tbl_contains(plan.argv, 'developer_instructions="workflow context"'))
 			end
 			for _, args in ipairs({
 				{ "-c", "some.option=1" },
@@ -157,12 +160,12 @@ Test.test(
 						flags = { ["inkdrop-mcp"] = mode },
 						prompt = "[orc-run:abc] literal; $(prompt)",
 					})
-					Test.eq(vim.list_slice(plan.argv, 1, 4), { "codex", "--no-daemon", "exec", "--json" })
+					Test.eq(util.list_slice(plan.argv, 1, 4), { "codex", "--no-daemon", "exec", "--json" })
 					Test.eq(
 						options(plan.argv, "--sandbox"),
 						role == "scoper" and "read-only" or "workspace-write"
 					)
-					Test.eq(vim.list_slice(plan.argv, #plan.argv - 4, #plan.argv - 1), codex_policy)
+					Test.eq(util.list_slice(plan.argv, #plan.argv - 4, #plan.argv - 1), codex_policy)
 					Test.eq(plan.argv[#plan.argv], "[orc-run:abc] literal; $(prompt)")
 					Test.eq(plan.env.ORC_WORKER_FILE, "/worker.json")
 					Test.eq(plan.env.INKDROP_LOCAL_PASSWORD, false)
@@ -193,11 +196,11 @@ Test.test("providers Codex bypasses daemon for all roles and Inkdrop modes", fun
 					args = { "--model", "native-model" },
 					prompt = "literal; assignment",
 				})
-				Test.eq(vim.list_slice(spec.argv, 1, 2), { "codex", "--no-daemon" })
+				Test.eq(util.list_slice(spec.argv, 1, 2), { "codex", "--no-daemon" })
 				if mode == "shared" then
-					Test.eq(vim.list_slice(spec.argv, 3, 4), { "-c", "mcp_servers.inkdrop.required=true" })
+					Test.eq(util.list_slice(spec.argv, 3, 4), { "-c", "mcp_servers.inkdrop.required=true" })
 				end
-				Test.eq(vim.list_slice(spec.argv, #spec.argv - 2), {
+				Test.eq(util.list_slice(spec.argv, #spec.argv - 2), {
 					"--model",
 					"native-model",
 					"literal; assignment",
@@ -207,57 +210,43 @@ Test.test("providers Codex bypasses daemon for all roles and Inkdrop modes", fun
 	end)
 end)
 
-Test.test("providers give Codex launches a writable Neovim log outside the checkout", function()
-	fixture(function(rt, state)
-		local temp, checkout = Test.temp(), Test.temp()
-		rt.cwd = checkout
-		Test.replace(vim.uv, "os_tmpdir", function()
-			return temp
-		end)
-		for _, scenario in ipairs({
-			{ role = "main", log = rt.path(vim.fn.stdpath("state"), "nvim.log") },
-			{ role = "implementer", transport = "tui", log = "nvim.log" },
-			{ role = "implementer", transport = "exec" },
-			{ role = "scoper", log = "" },
-		}) do
-			rt.env.NVIM_LOG_FILE = scenario.log
-			local env
-			if scenario.role == "main" then
-				Test.eq(cli.run(rt, { "codex", "--no-panes" }).code, 0)
-				env = state.launched[#state.launched].opts.env
-			else
-				env = providers.plan(rt, {
-					kind = "codex",
-					role = scenario.role,
-					transport = scenario.transport,
-				}).env
+Test.test(
+	"providers leave process log settings to the caller across harnesses and transports",
+	function()
+		fixture(function(rt, state)
+			local checkout, real = Test.temp(), runtime.new()
+			rt.cwd = checkout
+			for _, scenario in ipairs({
+				{ kind = "codex", role = "main" },
+				{ kind = "codex", role = "implementer", transport = "tui" },
+				{ kind = "codex", role = "implementer", transport = "exec" },
+				{ kind = "claude", role = "main" },
+			}) do
+				for _, log in ipairs({ false, "caller-owned.log" }) do
+					rt.env.NVIM_LOG_FILE = log or nil
+					local env
+					if scenario.kind == "codex" and scenario.role == "main" then
+						Test.eq(cli.run(rt, { "codex", "--no-panes" }).code, 0)
+						env = state.launched[#state.launched].opts.env
+					else
+						env = providers.plan(rt, scenario).env
+					end
+					Test.eq(env.NVIM_LOG_FILE, nil)
+					real.env.NVIM_LOG_FILE = rt.env.NVIM_LOG_FILE
+					local child = real.exec(
+						{ "/usr/bin/printenv", "NVIM_LOG_FILE" },
+						{ cwd = checkout, env = env }
+					)
+					Test.eq(
+						{ child.code, child.signal, child.stdout },
+						{ log and 0 or 1, 0, log and log .. "\n" or "" }
+					)
+					Test.eq(real.list(checkout), {})
+				end
 			end
-			local log = env.NVIM_LOG_FILE
-			assert(type(log) == "string", "Codex launch needs a Neovim log path")
-			assert(vim.startswith(log, temp .. "/"), log)
-			local child = vim
-				.system({ "nvim", "--clean", "--headless", "+lua io.write(vim.env.NVIM_LOG_FILE)", "+qa" }, {
-					cwd = checkout,
-					env = { NVIM_LOG_FILE = log },
-					text = true,
-				})
-				:wait(5000)
-			Test.eq(child.code, 0)
-			Test.eq(child.stdout, log)
-			assert(vim.uv.fs_stat(log), "temporary log is missing")
-			Test.eq(vim.uv.fs_stat(rt.path(checkout, "nvim.log")), nil)
-		end
-		local custom_log = rt.path(temp, "custom.log")
-		rt.env.NVIM_LOG_FILE = custom_log
-		Test.eq(providers.plan(rt, { kind = "codex", role = "main" }).env.NVIM_LOG_FILE, custom_log)
-		Test.eq(providers.plan(rt, { kind = "claude", role = "main" }).env.NVIM_LOG_FILE, nil)
-		rt.env.NVIM_LOG_FILE = nil
-		Test.replace(vim.uv, "os_tmpdir", function()
-			return temp .. "/missing"
 		end)
-		Test.eq(providers.plan(rt, { kind = "codex", role = "main" }).env.NVIM_LOG_FILE, "/dev/null")
-	end)
-end)
+	end
+)
 
 Test.test(
 	"providers scrub worker secrets while preserving harness auth and main environments",
@@ -277,12 +266,12 @@ Test.test(
 				"OTHER_OPENAI_KEY",
 			}
 			local auth = { "ANTHROPIC_API_KEY", "CLAUDE_TOKEN", "OPENAI_API_KEY", "codex_private_token" }
-			for _, name in ipairs(vim.list_extend(vim.deepcopy(secrets), auth)) do
+			for _, name in ipairs(util.list_extend(util.deepcopy(secrets), auth)) do
 				rt.env[name] = "synthetic-secret"
 			end
 			rt.env.MONKEY = "also-matches-key"
 			rt.env.NORMAL_SETTING = "safe"
-			local original = vim.deepcopy(rt.env)
+			local original = util.deepcopy(rt.env)
 			for _, kind in ipairs({ "claude", "codex" }) do
 				for _, mode in ipairs({ "inherit", "shared" }) do
 					for _, role in ipairs({ "implementer", "scoper", "main" }) do
@@ -302,20 +291,20 @@ Test.test(
 						end
 						for _, name in ipairs(auth) do
 							Test.eq(spec.env[name], nil)
-							Test.eq(vim.tbl_extend("force", {}, rt.env, spec.env)[name], "synthetic-secret")
+							Test.eq(util.tbl_extend("force", {}, rt.env, spec.env)[name], "synthetic-secret")
 						end
 						Test.eq(spec.env.NORMAL_SETTING, nil)
 						if role ~= "main" then
 							Test.eq(spec.env.MONKEY, false)
 						end
 						Test.eq(spec.argv[#spec.argv], "literal; worker assignment")
-						Test.eq(vim.list_slice(spec.argv, #spec.argv - 2), {
+						Test.eq(util.list_slice(spec.argv, #spec.argv - 2), {
 							"--model",
 							"native-model",
 							"literal; worker assignment",
 						})
 						if kind == "codex" and role ~= "main" then
-							Test.eq(vim.list_slice(spec.argv, #spec.argv - 6, #spec.argv - 3), codex_policy)
+							Test.eq(util.list_slice(spec.argv, #spec.argv - 6, #spec.argv - 3), codex_policy)
 						else
 							assert(not table.concat(spec.argv, " "):find("shell_environment_policy", 1, true))
 						end
@@ -342,7 +331,7 @@ Test.test("providers scopers are read-only with role-specific Claude models", fu
 				Test.eq(spec.env.ORC_ROLE, "scoper")
 				Test.eq(spec.env.ORC_WORKER_FILE, "/worker.json")
 				if kind == "codex" then
-					Test.eq(vim.list_slice(spec.argv, 1, 6), {
+					Test.eq(util.list_slice(spec.argv, 1, 6), {
 						"codex",
 						"--no-daemon",
 						"-c",
@@ -350,7 +339,7 @@ Test.test("providers scopers are read-only with role-specific Claude models", fu
 						"--sandbox",
 						"read-only",
 					})
-					Test.eq(vim.list_slice(spec.argv, 7, 10), codex_policy)
+					Test.eq(util.list_slice(spec.argv, 7, 10), codex_policy)
 					Test.eq(spec.argv[#spec.argv], "scope this")
 				else
 					Test.eq(options(spec.argv, "--model"), level == "default" and "haiku" or "sonnet")
@@ -415,8 +404,8 @@ Test.test(
 		fixture(function(rt, state)
 			local target = Test.temp()
 			local alias = Test.temp() .. "/alias"
-			assert(vim.uv.fs_symlink(target, alias))
-			local canonical = assert(vim.uv.fs_realpath(alias))
+			assert(uv.fs_symlink(target, alias))
+			local canonical = assert(uv.fs_realpath(alias))
 			rt.cwd = alias
 			state.files["/home/.claude.json"] = rt.encode({
 				projects = {
@@ -445,7 +434,10 @@ Test.test("providers preserve literal prompts and reject missing native override
 				workerFile = "/worker.json",
 				args = { "--", "--mcp-config", "literal prompt" },
 			})
-			Test.eq(vim.list_slice(spec.argv, #spec.argv - 2), { "--", "--mcp-config", "literal prompt" })
+			Test.eq(
+				util.list_slice(spec.argv, #spec.argv - 2),
+				{ "--", "--mcp-config", "literal prompt" }
+			)
 		end
 		for _, args in ipairs({ { "-c" }, { "--config", "" }, { "-p" } }) do
 			Test.raises("missing provider configuration", function()
@@ -531,7 +523,7 @@ Test.test(
 				rt,
 				{ kind = "codex", role = "implementer", args = { "-C", "/elsewhere", "-pwork" } }
 			)
-			Test.eq(vim.list_slice(inherited.argv, 11), { "-C", "/elsewhere", "-pwork" })
+			Test.eq(util.list_slice(inherited.argv, 11), { "-C", "/elsewhere", "-pwork" })
 		end)
 	end
 )
@@ -570,7 +562,7 @@ Test.test(
 				workerFile = "/worker.json",
 				prompt = "literal; assignment\nline two",
 			})
-			Test.eq(vim.list_slice(worker.argv, 1, 6), {
+			Test.eq(util.list_slice(worker.argv, 1, 6), {
 				"codex",
 				"--no-daemon",
 				"-c",
@@ -578,7 +570,7 @@ Test.test(
 				"--sandbox",
 				"workspace-write",
 			})
-			Test.eq(vim.list_slice(worker.argv, 7, 10), codex_policy)
+			Test.eq(util.list_slice(worker.argv, 7, 10), codex_policy)
 			Test.eq(worker.argv[11], "literal; assignment\nline two")
 			Test.eq(worker.cwd, "/worktree")
 			Test.eq(worker.env.ORC_ROLE, "implementer")
@@ -635,7 +627,7 @@ Test.test(
 				workerFile = "/record.json",
 			}
 			local plan = providers.plan(rt, request)
-			Test.eq(vim.list_slice(plan.argv, 2, 5), {
+			Test.eq(util.list_slice(plan.argv, 2, 5), {
 				"--strict-mcp-config",
 				"--mcp-config",
 				"/record.mcp.json",
@@ -698,7 +690,7 @@ Test.test(
 				end)
 			end
 			state.files["/claude-home/.claude.json"] =
-				rt.encode({ mcpServers = { inkdrop = { headers = {}, auth = vim.NIL, oauth = "" } } })
+				rt.encode({ mcpServers = { inkdrop = { headers = {}, auth = codec.null, oauth = "" } } })
 			state.gitFail = true
 			assert(providers.plan(rt, request).argv)
 			state.gitFail, state.gitOutput = false, ""
@@ -799,9 +791,9 @@ Test.test(
 				"--json",
 			})
 			Test.eq(state.probes[1].opts.cwd, "/task")
-			Test.eq(vim.list_slice(plan.argv, 7, 10), codex_policy)
-			Test.eq(vim.list_slice(plan.argv, 11), args)
-			Test.eq(vim.list_slice(plan.argv, 1, 6), {
+			Test.eq(util.list_slice(plan.argv, 7, 10), codex_policy)
+			Test.eq(util.list_slice(plan.argv, 11), args)
+			Test.eq(util.list_slice(plan.argv, 1, 6), {
 				"codex",
 				"--no-daemon",
 				"-c",
@@ -843,7 +835,7 @@ Test.test(
 			end
 			state.entry = {
 				enabled = true,
-				disabled_reason = vim.NIL,
+				disabled_reason = codec.null,
 				transport = { type = "streamable_http", url = endpoint },
 			}
 			state.probeFail = true
@@ -911,7 +903,7 @@ Test.test("providers workers start only allowlisted MCP servers", function()
 		)
 		Test.eq(rt.decode(state.files["/p.mcp.json"]).mcpServers.ink.command, "far")
 		local main = providers.plan(rt, { kind = "claude", role = "main" })
-		assert(not vim.tbl_contains(main.argv, "--strict-mcp-config"))
+		assert(not util.tbl_contains(main.argv, "--strict-mcp-config"))
 		local claude = providers.plan(rt, {
 			kind = "claude",
 			role = "implementer",
@@ -919,7 +911,7 @@ Test.test("providers workers start only allowlisted MCP servers", function()
 			workerFile = "/w/abc.json",
 		})
 		Test.eq(
-			vim.list_slice(claude.argv, 2, 4),
+			util.list_slice(claude.argv, 2, 4),
 			{ "--strict-mcp-config", "--mcp-config", "/w/abc.mcp.json" }
 		)
 		Test.eq(rt.decode(state.files["/w/abc.mcp.json"]).mcpServers, {

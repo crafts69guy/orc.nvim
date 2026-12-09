@@ -1,17 +1,18 @@
+local util = require("orc.util")
 local M = {}
 local MARK = { fail = "✗", warn = "!", info = "·" }
 local USAGE = "usage: orc context [--scope user|project|all] [--json]\n"
 local function trim(text)
-	return vim.trim(text or "")
+	return util.trim(text or "")
 end
 local function chars(text)
-	return vim.fn.strchars(text)
+	return util.utf8_count(text)
 end
 local function lines(text)
 	return (text:gsub("\r\n", "\n") .. "\n"):gmatch("(.-)\n")
 end
 local function keys(map)
-	local result = vim.tbl_keys(map or {})
+	local result = util.tbl_keys(map or {})
 	table.sort(result)
 	return result
 end
@@ -200,7 +201,7 @@ local function collect_sources(rt, root, cwd)
 		local description, name = data.description or "", data.name or fallback
 		local manual = data["disable-model-invocation"] == "true"
 		if harness == "codex" then
-			local policy = text(rt.path(vim.fs.dirname(path), "agents", "openai.yaml"), scope) or ""
+			local policy = text(rt.path(util.fs.dirname(path), "agents", "openai.yaml"), scope) or ""
 			manual = kind == "skill" and policy:match("allow_implicit_invocation:%s*false") ~= nil
 		end
 		push(scope, origin, kind, name, path, {
@@ -259,7 +260,7 @@ local function collect_sources(rt, root, cwd)
 			end
 			local count = chars(content)
 			for _, literal in ipairs(M.find_paths(content)) do
-				if not rt.exists(resolve(rt, literal, vim.fs.dirname(file))) then
+				if not rt.exists(resolve(rt, literal, util.fs.dirname(file))) then
 					add(
 						"warn",
 						"dangling-path",
@@ -270,7 +271,7 @@ local function collect_sources(rt, root, cwd)
 				end
 			end
 			for _, spec in ipairs(M.find_imports(content)) do
-				local target = resolve(rt, spec, vim.fs.dirname(file))
+				local target = resolve(rt, spec, util.fs.dirname(file))
 				if visited[target] then
 					add(
 						"warn",
@@ -312,9 +313,9 @@ local function collect_sources(rt, root, cwd)
 		{ cwd = cwd }
 	)
 	local lessons_path =
-		rt.path(common.code == 0 and vim.fs.dirname(trim(common.stdout)) or root, ".orc", "lessons.md")
+		rt.path(common.code == 0 and util.fs.dirname(trim(common.stdout)) or root, ".orc", "lessons.md")
 	local function lessons()
-		memory(rt.path(vim.fs.dirname(lessons_path), "validation.md"), "project", "project")
+		memory(rt.path(util.fs.dirname(lessons_path), "validation.md"), "project", "project")
 		local content = text(lessons_path, "project")
 		if not content then
 			return
@@ -356,7 +357,7 @@ local function collect_sources(rt, root, cwd)
 				memory(path, "project", "project")
 			end
 		end
-		local parent = vim.fs.dirname(directory)
+		local parent = util.fs.dirname(directory)
 		directory = parent ~= directory and parent or nil
 	end
 	lessons()
@@ -432,7 +433,7 @@ local function collect_sources(rt, root, cwd)
 		if current == root then
 			break
 		end
-		local parent = vim.fs.dirname(current)
+		local parent = util.fs.dirname(current)
 		current = parent ~= current and parent or nil
 	end
 	local config_path = rt.path(xdir, "config.toml")
@@ -603,7 +604,7 @@ function M.analyze(data, scope)
 					manual = manual + 1
 				else
 					counts[source.kind] = (counts[source.kind] or 0) + 1
-					if vim.tbl_contains({ "skill", "agent", "command" }, source.kind) then
+					if util.tbl_contains({ "skill", "agent", "command" }, source.kind) then
 						docs[#docs + 1] = source
 					end
 				end
@@ -784,7 +785,7 @@ function M.run(rt, argv)
 	if
 		not ok
 		or #positions ~= 0
-		or not vim.tbl_contains({ "all", "user", "project" }, flags.scope or "all")
+		or not util.tbl_contains({ "all", "user", "project" }, flags.scope or "all")
 	then
 		return { code = 1, out = "", err = USAGE }
 	end

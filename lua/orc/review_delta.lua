@@ -1,3 +1,5 @@
+local util = require("orc.util")
+local uv = require("luv")
 local M = {}
 
 local styles = { lua = "lua", ts = "slash", mts = "slash", cts = "slash" }
@@ -36,7 +38,7 @@ local function object_id(value)
 end
 
 local function with_temp_dir(rt, use)
-	local dir = vim.uv.fs_mkdtemp(vim.fn.tempname() .. "-XXXXXX")
+	local dir = util.fs.mkdtemp("orc-review")
 	if not dir then
 		return nil
 	end
@@ -58,11 +60,11 @@ function M.snapshot(rt, path)
 		end
 		local source = rt.abspath(index_path, path)
 		local index = rt.path(dir, "index")
-		local index_stat = vim.uv.fs_stat(source)
+		local index_stat = uv.fs_stat(source)
 		if
 			not index_stat
-			or not vim.uv.fs_copyfile(source, index)
-			or not vim.uv.fs_utime(index, index_stat.atime.sec, index_stat.mtime.sec)
+			or not uv.fs_copyfile(source, index)
+			or not uv.fs_utime(index, index_stat.atime.sec, index_stat.mtime.sec)
 		then
 			return nil
 		end
@@ -71,7 +73,7 @@ function M.snapshot(rt, path)
 			return nil
 		end
 		local written = rt.exec({ "git", "write-tree" }, options)
-		return written.code == 0 and object_id(vim.trim(written.stdout)) or nil
+		return written.code == 0 and object_id(util.trim(written.stdout)) or nil
 	end)
 end
 
@@ -108,7 +110,7 @@ local function removed_comment(style, line, closing)
 		if not ending then
 			return true, closing
 		end
-		return vim.trim(line:sub(ending + #closing)) == ""
+		return util.trim(line:sub(ending + #closing)) == ""
 	end
 	while closing or line ~= "" do
 		if closing then
@@ -116,7 +118,7 @@ local function removed_comment(style, line, closing)
 			if not ending then
 				return true, closing
 			end
-			line, closing = vim.trim(line:sub(ending + 2)), nil
+			line, closing = util.trim(line:sub(ending + 2)), nil
 		elseif line:sub(1, 2) == "/*" then
 			line, closing = line:sub(3), "*/"
 		else
@@ -173,7 +175,7 @@ function M.comment_only(diff_text)
 			if removed:find("\r", 1, true) or removed:find("\226\128[\168\169]") then
 				return false, "unexpected line terminator"
 			end
-			removed = vim.trim(removed)
+			removed = util.trim(removed)
 			if has_directive(style, removed) then
 				return false, "removed directive"
 			end
@@ -408,7 +410,7 @@ local function code_matches(rt, options, dir, reviewed, current)
 		}, options)
 		return result.code == 0 and rt.read(output) or nil
 	end
-	for _, file in ipairs(vim.split(paths, "\0", { plain = true, trimempty = true })) do
+	for _, file in ipairs(util.split(paths, "\0", { plain = true, trimempty = true })) do
 		local before, after = read_blob(reviewed, file), read_blob(current, file)
 		if not before or not after then
 			return false
@@ -424,7 +426,7 @@ local function code_matches(rt, options, dir, reviewed, current)
 			end
 		else
 			local old_tokens, new_tokens = typescript_tokens(before), typescript_tokens(after)
-			if not old_tokens or not new_tokens or not vim.deep_equal(old_tokens, new_tokens) then
+			if not old_tokens or not new_tokens or not util.deep_equal(old_tokens, new_tokens) then
 				return false
 			end
 		end

@@ -1,8 +1,7 @@
-# Rex actions and Neovim
+# Rex integration
 
-Rex owns terminals, windows and sessions. Orc owns project selection, task views
-and worker records. Personal keybindings and popup placement belong in the user's
-Rex configuration. All owned integration code is Lua.
+Rex owns terminals, windows and sessions. Orc tracks tasks and worker records.
+Configure personal keybindings in Rex.
 
 Start a headless Codex block with `orc pane start <feature> <task> --path <dir>
 --brief <file> --transport exec`. The Lua runner writes OSC 7501 root status with
@@ -14,8 +13,9 @@ and follow-up prompts; exec currently supports start/wait/close only. See the
 
 `pane start` requires the checkout's git toplevel unless `--allow-subdir` is given;
 `--here` can target another repository's checkout. Optional
-`--precheck '<cmd>'` runs in `--path` using `sh -c` before creation; failure returns
-`precheck-failed`, the exit code and the last 40 lines, with no pane or worker record.
+`--precheck '<cmd>'` runs in `--path` using `sh -c` before pane and record creation.
+Failure returns `precheck-failed` and the last 40 output lines. The exit code is
+128 plus the signal number when a signal terminates the command.
 `pane validate --check '<cmd>'` also runs with `sh -c` in the worker checkout.
 Use POSIX shell syntax in both flags and explicitly invoke any other interpreter
 that a script requires.
@@ -81,6 +81,11 @@ Use `pane wait --until report` to continue until a matching report with Status a
 Validation, native user-action block, exit/error or timeout. Plain wait distinguishes
 `turn-ended-no-report` from `blocked`; a report wait returns it with a hint only after
 five idle minutes without the run's report.
+For Exec workers, plain wait uses the saved runner result or Rex's observed
+process exit to confirm completion. Wait reads saved completion on its next poll
+even when the Rex event stream is quiet. `--until report` can return valid report
+evidence while the runner is still finishing. After reconnecting to Rex, wait
+refreshes worker state before checking acknowledgment or sleeping again.
 If a report wait times out before acknowledgment, its hint explains how to trust the hooks.
 When the `next` hint gives a complete primary review or close command, wait JSON
 also provides `nextArgv` as an array of strings starting with `orc`. Automation
@@ -90,100 +95,71 @@ are met. Hints that still need input, such as an answer file, omit `nextArgv`.
 ## Setup
 
 Orc looks for the CLI in `$REX_BIN_DIR` first, then on `PATH`, then in the
-macOS app's bundled Rex Server. In a Rex terminal, use
-`"$REX_BIN_DIR/rex" whoami --json` to verify the connection. A path such as
-`Rex.app/Contents/MacOS/rex` can launch the GUI on a case-insensitive volume,
-including when a `PATH` entry is a symlink.
+macOS app's bundled Rex Server. In a Rex terminal running fish, select the CLI
+for the examples below and verify the connection.
+
+```fish
+set -l rex_cli "$REX_BIN_DIR/rex"
+"$rex_cli" whoami --json
+```
+
+A path such as `Rex.app/Contents/MacOS/rex` can launch the GUI on a case-insensitive
+volume, including when a `PATH` entry is a symlink.
 
 Run `ORC_PANES=1 orc doctor` to check CLI discovery and the server connection
 separately. If the socket reports `operation not permitted`, run the specific
 CLI command in a terminal with Rex socket access or use the harness's
 per-command approval flow.
 
-Use `:Orc` for tasks, `:Orc projects` for the Snacks GHQ picker, and `:Orc workers`
-to search non-closed workers and focus their recorded Rex panes. All keep the
-existing editor running when their views close. Both pickers require
-[snacks.nvim](https://github.com/folke/snacks.nvim); project search also requires GHQ.
-The task panel and other workflow commands do not. Missing dependencies produce
-a diagnostic rather than silently switching to another picker.
+## Terminal workflow
 
-LazyVim already ships snacks.nvim. Otherwise add alongside the orc lazy.nvim spec:
+Run `orc status` from a project checkout for planned tasks and their states.
+Use `orc status --json` for worker records, including pair workers without a
+plan. The `workers` array includes each worker's checkout `path`, `brief` and
+run-specific `report`. Use `previousReport` while a follow-up is awaiting
+acknowledgment when that field is present. Open those paths in your editor,
+or use `git -C "$checkout" --no-pager diff HEAD` to inspect tracked changes.
 
-```lua
-{ "folke/snacks.nvim", opts = { picker = {} } }
+Use `orc pane wait <task> --path <dir> --until report` to wait for the current
+report and `orc pane prompt <task> --path <dir> --file <file>` to send a
+follow-up to a TUI worker.
+
+### Focus a worker pane
+
+Find the worker's `sessionId` and confirmed `blockId` in the status JSON.
+Use `"$rex_cli" whoami --json` to check that `host_id` and `instance_id` match the
+worker's `hostId` and `instanceId`, then focus the block in its session.
+
+```fish
+"$rex_cli" block focus -s "$session_id" "$block_id"
 ```
 
-## Popup entrypoints
+To display the session in a specific Rex app, use `"$rex_cli" -C "$client_id" actions`
+to verify it supports `session.select`, then run
+`"$rex_cli" -C "$client_id" do session.select session_id="$session_id"`. The target
+app must allow Remote Control for client actions.
 
-Rex actions can launch a dedicated terminal running Neovim with orc on its
-runtimepath:
+### Open a project session
 
-```lua
-require("orc").open({ cwd = project_path, client_id = originating_client, quit_on_close = true })
-require("orc").projects({ client_id = originating_client, quit_on_close = true })
-require("orc").workers({ cwd = project_path, client_id = originating_client, quit_on_close = true })
+Choose the repository directory (`ghq list -p` lists local GHQ repositories if
+you use GHQ), then create a Rex session in it.
+
+```fish
+"$rex_cli" session new project --cwd "$project_dir"
 ```
 
-`quit_on_close` defaults to false. Set it only for a dedicated popup, never an
-existing editor with user buffers. With it, the projects and workers pickers fill
-the whole popup editor, so size the Rex layer to the picker you want to see.
+The command prints the new session ID. Select that session in Rex to display
+its shell. If creation times out, inspect `"$rex_cli" ls` before retrying to avoid
+duplicate sessions.
 
-Use an argv array with `nvim -n -i NONE -c` and a correctly quoted Lua command.
-Quote strings with Lua `%q`, not shell interpolation. The Neovim it starts must
-expose the orc module and, for the pickers, snacks.nvim. Either use the normal
-configuration, or keep the popup free of editor UI such as dashboards and
-statuslines with `nvim --clean -u <init>`, where a minimal init adds orc and
-snacks.nvim to the runtimepath and calls `require("snacks").setup({ picker = {},
-notifier = {} })`. The notifier keeps errors out of the command line.
-
-The workers picker runs `orc status --json` asynchronously in `cwd` (the editor's
-current directory by default). Rows show `feature/task`, role (older records
-default to `implementer`), kind and state. Enter focuses the selected worker and
-closes the picker after success; workers without a confirmed block and focus
-failures show a diagnostic. Empty lists and startup failures show a message;
-dedicated popups keep that message in a buffer closable with Esc or q.
-
-Capture `ctx.client_id`, `ctx.session_id` and `ctx.block_id` in the Rex action.
-Do not choose an arbitrary app or assume its active pane is the action's target.
-The popup receives its own Rex block identity; never replace that identity with
-the source pane's ID. Task popups need the source pane's absolute local directory.
-Validate OSC 7 hosts and percent escapes; do not silently use HOME on failure.
-
-## Session identity and recovery
-
-The picker lists `ghq list -p`. Selection creates a fresh session with a shell in
-that repository; it does not run an agent, reuse a label, or change worktrees.
-When supplied, the originating client ID selects the exact Rex app. App switching
-requires the user's Remote Control setting; orc never enables it or redirects a
-denied request to another client.
-
-Creation and selection are separate. After confirmed creation, selection retries
-use the same session ID. A timed-out or malformed create reply can still mean a
-session exists: inspect `rex ls` before trying again in another picker. Double
-confirmation does not replay an in-flight create. Cancellation cannot undo an
-operation already accepted by the server.
-
-The adapter validates local Unix endpoints and host/server instance identity.
-Task focus uses recorded session/block IDs and selects that session on the
-originating app when available. Mismatched/restarted servers fail rather than
-using stale IDs. Labels are display text, not ownership. Same-user terminal
-access is not an OS sandbox.
-
-## Lifecycle and rollout
-
-Closing a view stops its own watchers and CLI children, leaving workers, created
-sessions and shared Inkdrop running. Late callbacks cannot update a closed view.
-An unconfirmed create is reported rather than automatically replayed or deleted.
-
-Rex's Lua host registers actions; Neovim's Lua host provides `vim.*` and Snacks.
-Do not import Neovim modules into the Rex configuration interpreter. Existing
-synchronous adapter methods remain compatible; interactive views use async calls.
+## Rex configuration
 
 Orc never writes, installs, stows or reloads the user's Rex config. Validate a
-draft with `rex config check <path>`. `rex do <path> --action <name>` exercises a
-draft without replacing the running config, but really executes the action:
-choose a test session/client and clean up only the IDs it creates. Activate a
-validated config with `rex config reload`; retain a backup for rollback.
+draft with `"$rex_cli" config check "$config_path"`. To exercise the draft, run
+`"$rex_cli" do "$config_path" --action "$action_name"` in a test session or client.
+This executes the action without replacing the running config. Clean up only the
+IDs it creates. Keep a backup for rollback, then activate the validated config
+with `"$rex_cli" config reload`.
 
 See the official [config execution model](https://www.superlogical.com/rex/docs/customize/config)
 and [action context and errors](https://www.superlogical.com/rex/docs/customize/actions).

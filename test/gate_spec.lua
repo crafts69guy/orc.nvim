@@ -1,5 +1,7 @@
 local gate = require("orc.gate")
 local runtime = require("orc.runtime")
+local support = require("test.support.harness")
+local uv = require("luv")
 
 local function fixture()
 	local root = Test.temp()
@@ -29,7 +31,7 @@ Test.test("gate timing separates queue and child and keeps timing out of the log
 	rt.clock = function()
 		return now
 	end
-	rt.write(lock, rt.encode({ pid = vim.uv.os_getpid() }))
+	rt.write(lock, rt.encode({ pid = uv.os_getpid() }))
 	rt.sleep = function(ms)
 		Test.eq(ms, 250)
 		now = now + ms
@@ -65,7 +67,7 @@ Test.test("gate malformed or incomplete owners recover safely and wait only once
 	}) do
 		local rt, lock = fixture()
 		rt.write(lock, metadata)
-		assert(vim.uv.fs_utime(lock, 1, 1))
+		assert(uv.fs_utime(lock, 1, 1))
 		Test.eq(gate.run(rt, { "--", "true" }).code, 0)
 		Test.eq(rt.exists(lock), false)
 	end
@@ -94,11 +96,12 @@ Test.test("gate signal cancellation preserves another owner and stops its own ch
 		rt.clock = function()
 			return now
 		end
-		local interrupt, finished, stopped
-		Test.replace(vim.uv, "new_signal", function()
+		local watchers = {}
+		local finished, stopped
+		Test.replace(uv, "new_signal", function()
 			return {
-				start = function(_, _, callback)
-					interrupt = callback
+				start = function(_, signal, callback)
+					watchers[signal] = callback
 					return true
 				end,
 				stop = function() end,
@@ -107,7 +110,7 @@ Test.test("gate signal cancellation preserves another owner and stops its own ch
 		end)
 		local ok, err = xpcall(function()
 			if waiting then
-				rt.write(lock, rt.encode({ pid = vim.uv.os_getpid() }))
+				rt.write(lock, rt.encode({ pid = uv.os_getpid() }))
 			else
 				rt.stream = function(_, opts)
 					finished = opts.on_exit
@@ -121,7 +124,7 @@ Test.test("gate signal cancellation preserves another owner and stops its own ch
 			end
 			rt.sleep = function(ms)
 				now = now + ms
-				interrupt(15)
+				assert(watchers[uv.constants.SIGTERM])("sigterm")
 			end
 			Test.eq(gate.run(rt, { "--timing", "--", "true" }).code, 143)
 			local data = assert(lines[#lines]:match("^orc gate: timing (.+)\n$"))
@@ -178,7 +181,7 @@ Test.test("gate locks streams logs and preserves child exit codes", function()
 		local stream = rt.stream
 		rt.stream = function(argv, opts, output)
 			local owner = rt.decode((assert(rt.read(lock))))
-			Test.eq(owner.pid, vim.uv.os_getpid())
+			Test.eq(owner.pid, uv.os_getpid())
 			Test.eq(owner.label, "fixture gate")
 			Test.eq(owner.cwd, rt.cwd)
 			Test.eq(type(owner.startedAt), "number")
@@ -210,7 +213,7 @@ Test.test("gate waits without spinning and recovers a dead owner", function()
 	rt.write(
 		lock,
 		rt.encode({
-			pid = vim.uv.os_getpid(),
+			pid = uv.os_getpid(),
 			label = "holder",
 			cwd = rt.cwd,
 			startedAt = os.time() - 10,
@@ -238,7 +241,7 @@ Test.test("gate recovers pre-boot pids with slack and an unavailable uptime", fu
 	local ok, err = xpcall(function()
 		for _, case in ipairs({ "previous-boot", "slack", "unavailable" }) do
 			local rt, lock = fixture()
-			Test.replace(vim.uv, "uptime", function()
+			Test.replace(uv, "uptime", function()
 				if case ~= "unavailable" then
 					return 1000
 				end
@@ -247,7 +250,7 @@ Test.test("gate recovers pre-boot pids with slack and an unavailable uptime", fu
 			rt.write(
 				lock,
 				rt.encode({
-					pid = vim.uv.os_getpid(),
+					pid = uv.os_getpid(),
 					label = "holder",
 					cwd = rt.cwd,
 					startedAt = os.time() - 1000 - (case == "slack" and 2 or 10),
@@ -278,7 +281,7 @@ Test.test("gate stale cleanup serializes reapers and recovers abandoned cleanup"
 		rt.write(lock, rt.encode({ pid = 2147483647 }))
 		rt.mkdir(lock .. ".reap")
 		if abandoned then
-			assert(vim.uv.fs_utime(lock .. ".reap", 1, 1))
+			assert(uv.fs_utime(lock .. ".reap", 1, 1))
 		end
 		local sleep = rt.sleep
 		rt.sleep = function(ms)
@@ -298,7 +301,7 @@ Test.test("gate stale cleanup serializes reapers and recovers abandoned cleanup"
 	rt.mkdir_lock = function(path)
 		local created = mkdir(path)
 		if created then
-			rt.write(lock, rt.encode({ pid = vim.uv.os_getpid() }))
+			rt.write(lock, rt.encode({ pid = uv.os_getpid() }))
 		end
 		return created
 	end
@@ -365,37 +368,73 @@ end)
 
 Test.test("gate independent processes serialize and interrupt releases its lock", function()
 	local rt, lock = fixture()
-	local bin = rt.path(rt.root, "bin", "orc")
-	local function start(command)
-		return vim.system({
-			vim.v.progpath,
-			"--clean",
-			"-l",
+	local bin, interpreter = rt.path(rt.root, "bin", "orc"), assert(uv.exepath())
+	local children = {}
+	local function start(command, on_stderr)
+		local result
+		local handle = rt.async({
+			interpreter,
 			bin,
 			"gate",
 			"--label",
 			"process fixture",
 			"--",
-			"sh",
+			"/bin/sh",
 			"-c",
 			command,
-		}, { cwd = rt.cwd, env = rt.env, clear_env = true, text = true })
+		}, { timeout = 7000, on_stderr = on_stderr }, function(value)
+			result = value
+		end)
+		children[#children + 1] = handle
+		return function()
+			assert(
+				support.wait(rt, 6000, function()
+					return result
+				end),
+				"gate fixture did not exit"
+			)
+			return assert(result)
+		end
 	end
-	local first = start("touch started; sleep 0.3; touch finished")
-	assert(vim.wait(5000, function()
-		return rt.exists(rt.path(rt.cwd, "started"))
-	end, 10))
-	local second = start("test -f finished")
-	Test.eq(first:wait(5000).code, 0)
-	local waited = second:wait(5000)
-	Test.eq(waited.code, 0)
-	assert(waited.stderr:find("waiting for process fixture", 1, true))
-	Test.eq(rt.exists(lock), false)
-	local interrupted = start("touch interrupt-started; exec sleep 10")
-	assert(vim.wait(5000, function()
-		return rt.exists(rt.path(rt.cwd, "interrupt-started"))
-	end, 10))
-	interrupted:kill(15)
-	assert(interrupted:wait(5000).code ~= 0)
-	Test.eq(rt.exists(lock), false)
+	local ok, err = xpcall(function()
+		local first =
+			start("touch started; while [ ! -f release ]; do sleep 0.02; done; touch finished")
+		assert(support.wait(rt, 5000, function()
+			return rt.exists(rt.path(rt.cwd, "started"))
+		end))
+		local queued = false
+		local second = start("test -f finished", function(chunk)
+			queued = queued or chunk:find("waiting for process fixture", 1, true) ~= nil
+		end)
+		assert(support.wait(rt, 5000, function()
+			return queued
+		end))
+		rt.write(rt.path(rt.cwd, "release"), "")
+		Test.eq(first().code, 0)
+		Test.eq(second().code, 0)
+		Test.eq(rt.exists(lock), false)
+		local interrupted = start('echo "$$" > child.pid; exec /bin/sleep 10')
+		local pid
+		assert(support.wait(rt, 5000, function()
+			pid = tonumber((rt.read(rt.path(rt.cwd, "child.pid"))))
+			return pid
+		end))
+		assert(uv.kill(rt.decode(assert(rt.read(lock))).pid, "sigterm"))
+		Test.eq(interrupted().code, 143)
+		local alive, _, reason = uv.kill(assert(pid), 0)
+		assert(not alive and reason == "ESRCH", "gate exited with a live child")
+		Test.eq(rt.exists(lock), false)
+	end, debug.traceback)
+	for _, child in ipairs(children) do
+		if child.running() then
+			child.stop()
+			assert(
+				support.wait(rt, 2000, function()
+					return not child.running()
+				end),
+				"gate child was not reaped"
+			)
+		end
+	end
+	assert(ok, err)
 end)

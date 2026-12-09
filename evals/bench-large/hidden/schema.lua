@@ -1,6 +1,7 @@
+local codec = require("orc.codec")
 return function(api, t)
 	local function json(value)
-		return vim.json.decode(value)
+		return codec.decode(value)
 	end
 	local function valid(value, schema)
 		t.eq(api.validate(value, schema), {})
@@ -17,18 +18,18 @@ return function(api, t)
 		assert(found, "missing " .. keyword .. " at " .. (path or ""))
 	end
 	t.test("schema booleans and invalid schema types", function()
-		valid(vim.NIL, true)
+		valid(codec.null, true)
 		invalid("anything", false, "false")
-		for _, schema in ipairs({ 1, "schema", vim.NIL, {} }) do
+		for _, schema in ipairs({ 1, "schema", codec.null, {} }) do
 			t.error("TypeError", function()
 				api.validate(1, schema)
 			end)
 		end
 	end)
 	for _, case in ipairs({
-		{ "null", vim.NIL },
+		{ "null", codec.null },
 		{ "boolean", false },
-		{ "object", vim.empty_dict() },
+		{ "object", codec.empty_object() },
 		{ "array", {} },
 		{ "number", 1.2 },
 		{ "integer", 1 },
@@ -43,7 +44,7 @@ return function(api, t)
 		valid("x", { type = { "number", "string" } })
 		invalid(1.5, { type = "integer" }, "type")
 		invalid({}, { type = "object" }, "type")
-		invalid(vim.empty_dict(), { type = "array" }, "type")
+		invalid(codec.empty_object(), { type = "array" }, "type")
 	end)
 	t.test("schema JSON deep equality respects keys order types and array shape", function()
 		valid(json('{"a":1,"b":[true,null]}'), { const = json('{"b":[true,null],"a":1}') })
@@ -51,12 +52,12 @@ return function(api, t)
 		invalid({ 1, 2 }, { const = { 1 } }, "const")
 		invalid(json('{"a":1}'), { const = json('{"b":1}') }, "const")
 		invalid(json('{"a":1}'), { const = json('{"a":2}') }, "const")
-		invalid({}, { const = vim.empty_dict() }, "const")
+		invalid({}, { const = codec.empty_object() }, "const")
 		invalid(false, { enum = { true, 1 } }, "enum")
 		valid(false, { const = false })
 	end)
 	t.test("schema objects required additional and escaped pointers", function()
-		invalid(vim.empty_dict(), { required = { "a", "b" } }, "required")
+		invalid(codec.empty_object(), { required = { "a", "b" } }, "required")
 		invalid({ extra = true }, { additionalProperties = false }, "additionalProperties")
 		valid(
 			{ allowed = 1 },

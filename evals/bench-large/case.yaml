@@ -11,7 +11,7 @@ execution:
   max_turns: 200
   timeout_seconds: 2700
   allowed_tools: [Read, Glob, Grep, Bash, Edit, Write, Agent, Skill]
-  prompt: "Implement the three independent Lua modules from SPEC.md on feat/x with your own tests. Land each module as a separate conventional commit. Run nvim --clean -l check.lua last."
+  prompt: "Implement the three independent Lua modules from SPEC.md on feat/x with your own tests. Land each module as a separate conventional commit. Run luajit check.lua last."
 graders:
   - {"name":"acceptance-cron-80","type":"regex","target":{"source":"file","path":"check.out"},"flags":"m","pattern":"^acceptance cron: \\d+/\\d+ (?:[89]\\d|100)%$"}
   - {"name":"acceptance-cron-all","type":"regex","target":{"source":"file","path":"check.out"},"flags":"m","pattern":"^acceptance cron: \\d+/\\d+ 100%$"}

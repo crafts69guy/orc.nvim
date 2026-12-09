@@ -1,44 +1,105 @@
-local root =
-	assert(vim.uv.fs_realpath(vim.fs.dirname(vim.fs.dirname(debug.getinfo(1, "S").source:sub(2)))))
+local rt = require("orc.runtime").new()
+local uv = require("luv")
+local runner = rt.path(rt.root, "test", "run.lua")
 
--- Run test/run.lua against a temp root holding the given spec bodies.
-local function run_specs(specs, log_file)
-	local temp = Test.temp()
-	vim.fn.mkdir(temp .. "/test", "p")
+local function run_specs(specs, args, coverage_source)
+	local caller, fixtures = Test.temp(), Test.temp()
 	for index, body in ipairs(specs) do
-		vim.fn.writefile(vim.split(body, "\n"), string.format("%s/test/%02d_spec.lua", temp, index))
+		rt.write(("%s/test/%02d_spec.lua"):format(fixtures, index), body)
 	end
-	return vim
-		.system({ "nvim", "--clean", "-l", root .. "/test/run.lua" }, {
-			text = true,
-			cwd = temp,
-			env = { ORC_TEST_ROOT = temp, NVIM_LOG_FILE = log_file or "/dev/null" },
-		})
-		:wait(20000)
+	if coverage_source then
+		rt.write(rt.path(fixtures, "lua", "sample.lua"), coverage_source)
+	end
+	local command = { assert(uv.exepath()), runner }
+	for _, value in ipairs(args or {}) do
+		command[#command + 1] = value
+	end
+	local result = rt.exec(command, {
+		timeout = 20000,
+		cwd = caller,
+		env = {
+			ORC_TEST_ROOT = fixtures,
+			ORC_OWNED = "session",
+			REX_SESSION = "session",
+			INKDROP_USER = "session",
+			CLAUDE_CONFIG_DIR = "session",
+			CODEX_HOME = "session",
+			TMPDIR = fixtures,
+		},
+	})
+	Test.eq(result.signal, 0)
+	Test.eq(rt.list(caller), {})
+	return result, fixtures
 end
 
-Test.test("runner replaces the Neovim fallback log path for child processes", function()
-	-- In the sandbox the outer Neovim may already have written ./nvim.log before Lua starts.
-	local existed = vim.uv.fs_stat("nvim.log")
+Test.test("runner isolates invoking session variables in the test host and its children", function()
 	local result = run_specs({
-		[[Test.test("log path", function()
-			local path = assert(vim.env.NVIM_LOG_FILE)
-			assert(vim.startswith(path, "/"), "expected an absolute log path, got " .. path)
-			local child = vim.system({"env"}, {text = true}):wait()
-			assert(child.stdout:find("NVIM_LOG_FILE=" .. path, 1, true))
+		[[Test.test("isolated", function()
+			local rt = require("orc.runtime").new()
+			local child = rt.exec({"/usr/bin/env"})
+			assert(child.code == 0 and child.signal == 0, child.stderr)
+			for _, name in ipairs({"ORC_TEST_ROOT", "ORC_OWNED", "REX_SESSION", "INKDROP_USER", "CLAUDE_CONFIG_DIR", "CODEX_HOME"}) do
+				assert(os.getenv(name) == nil, name)
+				assert(rt.env[name] == nil, name)
+				assert(not child.stdout:find(name .. "=", 1, true), name)
+			end
 		end)]],
-	}, "nvim.log")
+	})
 	assert(result.code == 0, result.stdout .. result.stderr)
-	assert(existed or not vim.uv.fs_stat("nvim.log"), "child runner created nvim.log in caller cwd")
-	Test.eq(require("orc.runtime").new().env.NVIM_LOG_FILE, vim.env.NVIM_LOG_FILE)
 end)
 
-Test.test("runner exits 0 and reports a passing run", function()
-	local result =
-		run_specs({ 'Test.test("fine", function() Test.eq(vim.env.NVIM_LOG_FILE, "/dev/null") end)' })
+Test.test("runner discovers specs in order and supports literal filters", function()
+	local result = run_specs({
+		'Test.test("[fine] first", function() end)',
+		'Test.test("excluded", function() error("filter missed") end)\nTest.test("[fine] second", function() end)',
+	}, { "--filter", "[fine]" })
 	Test.eq(result.code, 0)
-	assert(result.stdout:find("# pass 1", 1, true), result.stdout)
+	Test.eq(result.stdout, "ok [fine] first\nok [fine] second\n# pass 2\n# fail 0\n")
 end)
+
+Test.test("runner rejects filters with no matching tests", function()
+	local result = run_specs({ 'Test.test("fine", function() end)' }, { "--filter", "never matches" })
+	Test.eq(result.code, 1)
+	assert(result.stderr:find("no tests matched", 1, true), result.stderr)
+	assert(not result.stdout:find("# pass", 1, true), result.stdout)
+end)
+
+Test.test("runner fails on an instrumentation error before running any tests", function()
+	local result, fixtures = run_specs(
+		{ 'Test.test("fine", function() end)' },
+		{ "--coverage" },
+		"local function incomplete("
+	)
+	Test.eq(result.code, 1)
+	assert(result.stderr:find("coverage: unsupported Lua syntax", 1, true), result.stderr)
+	assert(not result.stdout:find("ok fine", 1, true), result.stdout)
+	assert(not rt.exists(rt.path(fixtures, "coverage")))
+end)
+
+Test.test(
+	"runner reports all three coverage metrics and fails a passing spec below the floor",
+	function()
+		local result, fixtures = run_specs({
+			[[Test.test("covered branch", function() Test.eq(require("sample")(true), 1) end)]],
+		}, { "--coverage" }, "return function(flag) if flag then return 1 end end")
+		Test.eq(result.code, 1)
+		assert(result.stdout:find("ok covered branch\n", 1, true), result.stdout)
+		assert(result.stderr:find("branches 50.00% < 90.00% (1/2)", 1, true), result.stderr)
+		local report = rt.decode(assert(rt.read(rt.path(fixtures, "coverage", "report.json"))))
+		for _, name in ipairs({ "lines", "branches", "functions" }) do
+			local metric = name == "branches" and { hit = 1, total = 2, percent = 50 }
+				or { hit = 1, total = 1, percent = 100 }
+			Test.eq(report[name], metric)
+			local expected = ("# coverage %s %d/%d %.2f%%"):format(
+				name,
+				metric.hit,
+				metric.total,
+				metric.percent
+			)
+			assert(result.stdout:find(expected, 1, true), result.stdout)
+		end
+	end
+)
 
 Test.test("runner exits 1 for a failing test", function()
 	local result = run_specs({ 'Test.test("bad", function() error("boom") end)' })
@@ -82,14 +143,43 @@ Test.test("runner restores Test.replace values in stack order after every test",
 	assert(result.stdout:find("# pass 3", 1, true), result.stdout)
 end)
 
-Test.test("runner fails when Neovim quits before the run finishes", function()
-	local result = run_specs({
-		'Test.test("quitter", function() vim.cmd("qa") end)',
+Test.test("runner fails and removes temporary files when a test exits early", function()
+	local result, fixtures = run_specs({
+		'Test.test("quitter", function() Test.temp(); os.exit(0) end)',
 		'Test.test("later", function() end)',
 	})
-	assert(result.code ~= 0, "expected non-zero exit, got " .. result.code)
+	Test.eq(result.code, 1)
 	assert(
 		result.stderr:find("exited before the run finished (last test: quitter)", 1, true),
+		result.stderr
+	)
+	assert(not result.stdout:find("# pass", 1, true), result.stdout)
+	Test.eq(rt.list(fixtures), { "test" })
+end)
+
+Test.test("runner cleans up after early exit even when coverage shutdown fails", function()
+	local result, fixtures = run_specs({
+		[[Test.test("quitter with nested coverage", function()
+			Test.temp()
+			local coverage = require("test.support.coverage")
+			local _, manifest = coverage.instrument("return true", "nested.lua")
+			coverage.collector({ manifest }).activate()
+			os.exit(0)
+		end)]],
+	}, { "--coverage" }, "return true")
+	Test.eq(result.code, 1)
+	Test.eq(rt.list(fixtures), { "lua", "test" })
+	assert(
+		result.stderr:find(
+			"exited before the run finished (last test: quitter with nested coverage)",
+			1,
+			true
+		),
+		result.stderr
+	)
+	assert(result.stderr:find("coverage shutdown failed", 1, true), result.stderr)
+	assert(
+		result.stderr:find("coverage: collectors must stop in reverse order", 1, true),
 		result.stderr
 	)
 	assert(not result.stdout:find("# pass", 1, true), result.stdout)

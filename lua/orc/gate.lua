@@ -1,5 +1,6 @@
+local util = require("orc.util")
+local uv = require("luv")
 local M = {}
-local uv = vim.uv
 
 local function alive(pid)
 	if type(pid) ~= "number" or pid < 1 or pid % 1 ~= 0 then
@@ -25,7 +26,7 @@ function M.run(rt, argv)
 				"gate.lock"
 			)
 	)
-	rt.mkdir(vim.fs.dirname(lock))
+	rt.mkdir(util.fs.dirname(lock))
 	local owner =
 		{ pid = uv.os_getpid(), label = flags.label or command[1], cwd = rt.cwd, startedAt = os.time() }
 	local held, log, child, interrupted, finished, write_error
@@ -34,10 +35,13 @@ function M.run(rt, argv)
 	local reaper = lock .. ".reap"
 	local reaping = false
 	local signals = {}
+	local function child_pending()
+		return child and (not finished or finished.stop_error and child.running())
+	end
 	local function cleanup()
-		if child and not finished then
+		if child_pending() then
 			child.stop()
-			while not finished do
+			while child_pending() do
 				rt.sleep(25)
 			end
 		end
@@ -59,8 +63,6 @@ function M.run(rt, argv)
 		end
 		signals = {}
 	end
-	-- Neovim also handles fatal signals itself, which can bypass the Lua return path.
-	local leave = vim.api.nvim_create_autocmd("VimLeavePre", { callback = cleanup })
 	local function emit(chunk, stderr)
 		local ok, err = pcall(function()
 			local output = stderr and io.stderr or io.stdout
@@ -68,7 +70,8 @@ function M.run(rt, argv)
 			if flags.timing and stderr and chunk ~= "" then
 				stderr_at_line_start = chunk:sub(-1) == "\n"
 			end
-			output:flush()
+			local _, flush_error = output:flush()
+			assert(not flush_error, flush_error)
 			if log then
 				assert(log:write(chunk))
 				assert(log:flush())
@@ -99,11 +102,19 @@ function M.run(rt, argv)
 	end
 	local queue_started = flags.timing and rt.clock() or nil
 	local ok, response = xpcall(function()
-		for _, name in ipairs({ "sigint", "sigterm", "sighup", "sigquit" }) do
+		for _, signal in ipairs({
+			uv.constants.SIGPIPE,
+			uv.constants.SIGINT,
+			uv.constants.SIGTERM,
+			uv.constants.SIGHUP,
+			uv.constants.SIGQUIT,
+		}) do
 			local handle = assert(uv.new_signal())
 			signals[#signals + 1] = handle
-			assert(handle:start(name, function(number)
-				interrupted = number
+			assert(handle:start(signal, function()
+				if signal ~= uv.constants.SIGPIPE then
+					interrupted = signal
+				end
 			end))
 		end
 		local announced = false
@@ -175,16 +186,21 @@ function M.run(rt, argv)
 			end,
 			on_exit = function(value)
 				finished = value
-				command_finished = flags.timing and rt.clock() or nil
+				if not value.stop_error then
+					command_finished = flags.timing and rt.clock() or nil
+				end
 			end,
 		}, function(chunk)
 			emit(chunk, false)
 		end)
-		while not finished do
-			if interrupted or write_error then
+		while child_pending() do
+			if not finished and (interrupted or write_error) then
 				child.stop()
 			end
 			rt.sleep(25)
+		end
+		if flags.timing and finished.stop_error then
+			command_finished = rt.clock()
 		end
 		assert(not write_error, write_error)
 		return {
@@ -192,12 +208,11 @@ function M.run(rt, argv)
 				or finished.signal ~= 0 and 128 + finished.signal
 				or finished.code,
 			out = "",
-			err = "",
+			err = finished.stop_error and finished.stop_error .. "\n" or "",
 		}
 	end, debug.traceback)
 	local queue_finished = queue_started and (acquired_at or rt.clock()) or nil
 	cleanup()
-	vim.api.nvim_del_autocmd(leave)
 	if queue_started and queue_finished then
 		pcall(function()
 			local fields = {

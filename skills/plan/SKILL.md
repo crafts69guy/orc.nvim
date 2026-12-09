@@ -39,7 +39,7 @@ Base branch: feat/example
   files: [lua/example.lua, test/example_spec.lua]
   depends_on: []
   size: substantial
-  validate: "nvim --clean -l test/run.lua  # expect: exit 0, 0 failures"
+  validate: "luajit test/run.lua  # expect: exit 0, 0 failures"
 ```
 ````
 

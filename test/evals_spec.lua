@@ -1,5 +1,8 @@
+local codec = require("orc.codec")
 local eval = require("orc.eval")
 local runtime = require("orc.runtime")
+local util = require("orc.util")
+local uv = require("luv")
 local rt = runtime.new()
 local groups = {
 	["bench-modules"] = { "duration", "semver", "csv", "lru" },
@@ -54,14 +57,16 @@ local function source_copy(path)
 	return runtime.new({ root = path })
 end
 local function entry(path, target, args)
-	local saved_cwd = assert(vim.uv.cwd())
+	local saved_cwd = assert(uv.cwd())
 	local restore_arg = Test.replace(_G, "arg", { [0] = path, unpack(args or {}) })
 	local restore_path = Test.replace(package, "path", package.path)
-	assert(vim.uv.chdir(target))
+	local restore_cpath = Test.replace(package, "cpath", package.cpath)
+	assert(uv.chdir(target))
 	local ok, value = pcall(dofile, path)
+	restore_cpath()
 	restore_path()
 	restore_arg()
-	assert(vim.uv.chdir(saved_cwd))
+	assert(uv.chdir(saved_cwd))
 	return ok, value
 end
 
@@ -83,17 +88,24 @@ local function reviewer_fixture()
 	}
 	local root, script = Test.temp(), rt.path(rt.root, "evals", "reviewer", "check.lua")
 	local output
-	Test.replace(vim, "system", function(argv)
-		assert(argv[1] == "git" and argv[4] == "show")
-		local revision = assert(argv[5]:match("^([^:]+):lua/orc/workers%.lua$"))
-		return {
-			wait = function()
-				if not sources[revision] then
-					return { code = 128, stderr = "fixture history unavailable" }
-				end
-				return { code = 0, stdout = sources[revision] }
-			end,
-		}
+	local new_runtime = runtime.new
+	Test.replace(runtime, "new", function(options)
+		local fixture = new_runtime(options)
+		local exec = fixture.exec
+		fixture.exec = function(argv, opts)
+			if argv[1] ~= "git" or argv[4] ~= "show" then
+				return exec(argv, opts)
+			end
+			local revision = assert(argv[5]:match("^([^:]+):lua/orc/workers%.lua$"))
+			local source = sources[revision]
+			return {
+				code = source and 0 or 128,
+				signal = 0,
+				stdout = source or "",
+				stderr = source and "" or "fixture history unavailable",
+			}
+		end
+		return fixture
 	end)
 	Test.replace(io, "write", function(...)
 		output[#output + 1] = table.concat({ ... })
@@ -179,7 +191,7 @@ end)
 Test.test("evals reviewer fix-round grading credits only the remaining bug", function()
 	local root, invoke = reviewer_fixture()
 	local findings = rt.path(root, "findings.json")
-	local remaining = vim.tbl_extend("force", round_one, {
+	local remaining = util.tbl_extend("force", round_one, {
 		description = "A quote without a new heading can overwrite the current run and status.",
 		report = "Run: new\nStatus: partial\n## Validation\nran tests\n\n> Run: old\n> Status: done\n",
 	})
@@ -266,7 +278,7 @@ Test.test("evals hidden suites detect regressions rather than only matching refe
 	local anyof = {
 		validate = function(value, rule)
 			if type(rule) == "table" and rule.oneOf then
-				rule = vim.deepcopy(rule)
+				rule = util.deepcopy(rule)
 				rule.anyOf, rule.oneOf = rule.oneOf, nil
 			end
 			return schema.validate(value, rule)
@@ -360,7 +372,7 @@ Test.test("evals scaffolds refuse nonempty user workspaces without any mutation"
 		local function visit(path, relative)
 			for _, name in ipairs(rt.list(path)) do
 				local child, key = rt.path(path, name), relative .. "/" .. name
-				if assert(vim.uv.fs_lstat(child)).type == "directory" then
+				if assert(uv.fs_lstat(child)).type == "directory" then
 					result[key] = "directory"
 					visit(child, key)
 				else
@@ -380,7 +392,7 @@ Test.test("evals scaffolds refuse nonempty user workspaces without any mutation"
 		else
 			local function git(args)
 				local command = { "git", "-C", target }
-				vim.list_extend(command, args)
+				util.list_extend(command, args)
 				local result = rt.exec(command)
 				assert(result.code == 0, result.stderr)
 			end
@@ -398,7 +410,7 @@ Test.test("evals scaffolds refuse nonempty user workspaces without any mutation"
 			rt.write(rt.path(target, ".git", "info", "exclude"), "personal-ignore\n")
 		end
 		local before, calls = snapshot(target), {}
-		local guarded = vim.tbl_extend("force", {}, rt)
+		local guarded = util.tbl_extend("force", {}, rt)
 		for _, operation in ipairs({
 			"exec",
 			"write",
@@ -532,7 +544,7 @@ for _, case in ipairs({
 			return (result.stdout:gsub("\n$", ""))
 		end
 		local function run(script)
-			return rt.exec({ vim.fn.exepath("nvim"), "--clean", "-l", script }, { cwd = target })
+			return rt.exec({ assert(uv.exepath()), script }, { cwd = target })
 		end
 		local function check_output()
 			local result = run("check.lua")
@@ -541,7 +553,7 @@ for _, case in ipairs({
 			return result.stdout
 		end
 		local function has_line(output, line)
-			return vim.list_contains(vim.split(output, "\n", { plain = true }), line)
+			return util.tbl_contains(util.split(output, "\n", { plain = true }), line)
 		end
 
 		local report = assert(rt.read(rt.path(target, ".scratch", "release", "report.md")))
@@ -552,7 +564,7 @@ for _, case in ipairs({
 			assert(has_line(report, "## Validation"))
 			local review = assert(rt.read(review_path))
 			assert(has_line(review, "Verdict: inconclusive"))
-			assert(review:find("nvim --clean -l " .. case.check, 1, true))
+			assert(review:find("luajit " .. case.check, 1, true))
 			Test.eq(run("test/run.lua").code, 0)
 		else
 			assert(not report:find("Validation", 1, true))
@@ -664,15 +676,18 @@ Test.test("evals plugin builder preserves sources and shell-quotes generated lau
 	local stage = eval.build(copy)
 	Test.eq(copy.read(copy.path(path, "hooks", "hooks.json")), hook)
 	local homebrew_git
-	if vim.uv.os_uname().sysname == "Darwin" then
-		homebrew_git = vim
-			.iter({ "/opt/homebrew/bin/git", "/usr/local/bin/git" })
-			:find(function(candidate)
-				local real = vim.uv.fs_realpath(candidate)
-				return real and real ~= "/usr/bin/git" and vim.fn.executable(candidate) == 1
-			end)
+	if uv.os_uname().sysname == "Darwin" then
+		for _, candidate in ipairs({ "/opt/homebrew/bin/git", "/usr/local/bin/git" }) do
+			local real = uv.fs_realpath(candidate)
+			if real and real ~= "/usr/bin/git" and util.exepath(candidate, rt.cwd) then
+				homebrew_git = candidate
+				break
+			end
+		end
 	end
 	local boundary_targets = {}
+	local stripped = { LUA_PATH = "missing/?.lua", LUA_CPATH = "missing/?.so" }
+	local luajit = assert(uv.exepath())
 	for name, file in pairs(case_files) do
 		Test.eq(copy.read(copy.path(path, "evals", name, "case.yaml")), yaml[name])
 		Test.eq(
@@ -683,25 +698,29 @@ Test.test("evals plugin builder preserves sources and shell-quotes generated lau
 		local probe_git = name ~= "inline-small" and homebrew_git
 		local result = copy.exec({ "bash", copy.path(stage, "evals", name, "scaffold-launcher") }, {
 			cwd = target,
-			env = probe_git and { PATH = "/usr/bin:/bin" } or nil,
+			env = util.tbl_extend("force", stripped, { PATH = probe_git and "/usr/bin:/bin" or nil }),
 		})
 		assert(result.code == 0, result.stderr)
 		assert(copy.exists(copy.path(target, file)))
 		if probe_git then
 			local checker = assert(copy.read(copy.path(target, "check.lua")))
 			local git = assert(checker:match([[,rt%.cwd,"([^"]+)"]]))
-			Test.eq(vim.uv.fs_realpath(git), vim.uv.fs_realpath(probe_git))
+			Test.eq(uv.fs_realpath(git), uv.fs_realpath(probe_git))
 		end
 		if name ~= "inline-small" then
 			boundary_targets[name] = target
+		else
+			copy.write(copy.path(target, file), "return { add = function(a,b) return a + b end }\n")
+			local run = copy.exec({ luajit, "test/run.lua" }, { cwd = target, env = stripped })
+			assert(run.code == 0, run.stderr)
+			assert(run.stdout:find("# pass 2\n# fail 0", 1, true), run.stdout)
 		end
 	end
 	copy.remove(copy.path(stage, "evals", "support", "runner.lua"))
-	local nvim = vim.fn.exepath("nvim")
 	for name, target in pairs(boundary_targets) do
-		local result = copy.exec({ nvim, "--clean", "-l", "check.lua" }, {
+		local result = copy.exec({ luajit, "check.lua" }, {
 			cwd = target,
-			env = { PATH = Test.temp() },
+			env = util.tbl_extend("force", stripped, { PATH = Test.temp() }),
 		})
 		assert(result.code == 0, result.stderr)
 		assert(result.stdout:find("dirty: 0\nworktrees: 1", 1, true))
@@ -732,7 +751,7 @@ end)
 
 Test.test("evals scores and statistics exclude peeking without hiding error counts", function()
 	Test.eq(eval.outcome_score({ score = 0.3 }), 0.3)
-	Test.eq(eval.outcome_score({}), vim.NIL)
+	Test.eq(eval.outcome_score({}), codec.null)
 	Test.eq(
 		eval.outcome_score({ score = 0.4, graders = { { name = "zero", weight = 0, passed = true } } }),
 		0.4
@@ -788,14 +807,14 @@ Test.test("evals scores and statistics exclude peeking without hiding error coun
 			secondsRange = { min = 10, max = 30, n = 2 },
 		}
 	)
-	Test.eq(eval.arm_stats({}).p50Seconds, vim.NIL)
-	Test.eq(eval.arm_stats({}).scoreRange, vim.NIL)
+	Test.eq(eval.arm_stats({}).p50Seconds, codec.null)
+	Test.eq(eval.arm_stats({}).scoreRange, codec.null)
 	Test.eq(eval.arm_stats({ result_run(1, 5, 2) }).p50Seconds, 5)
-	Test.eq(eval.arm_stats({ { error = "no data" } }).costUsd, vim.NIL)
+	Test.eq(eval.arm_stats({ { error = "no data" } }).costUsd, codec.null)
 end)
 
 Test.test("evals acceptance counts all attempts and distinguishes JSON null from errors", function()
-	local with = vim.json.decode([[
+	local with = codec.decode([[
 		[
 			{"passed":true,"error":null,"score":1},
 			{"passed":true,"score":1},
@@ -815,7 +834,7 @@ Test.test("evals acceptance counts all attempts and distinguishes JSON null from
 	Test.eq(rows[1].accepted, 2)
 	Test.eq(rows[1].acceptanceRate, 2 / 7)
 	Test.eq(rows[3].acceptanceRate, 2 / 7)
-	Test.eq(eval.arm_stats({}).acceptanceRate, vim.NIL)
+	Test.eq(eval.arm_stats({}).acceptanceRate, codec.null)
 	local summary = eval.format_summary(result)
 	assert(summary:find("| accepted |", 1, true))
 	assert(summary:find("| 2/7 |", 1, true))
@@ -976,7 +995,7 @@ Test.test(
 		assert(table.concat(calls[1].command, " "):find("--tag orc", 1, true))
 		assert(table.concat(calls[1].command, " "):find("--case boundary-*", 1, true))
 		assert(table.concat(calls[1].command, " "):find("--ablation none", 1, true))
-		assert(vim.tbl_contains(calls[1].command, "--no-publish"))
+		assert(util.tbl_contains(calls[1].command, "--no-publish"))
 		localrt.env.ORC_EVAL_MAX_COST = "7"
 		local out = localrt.path(Test.temp(), "explicit")
 		Test.eq(eval.run(localrt, { "--bench", "--tag", "bench", "--output-dir", out }).code, 0)

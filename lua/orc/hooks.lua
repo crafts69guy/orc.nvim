@@ -1,3 +1,6 @@
+local codec = require("orc.codec")
+local util = require("orc.util")
+local uv = require("luv")
 local M = {}
 local restricted = { implementer = true, scoper = true, reviewer = true, ["comment-sicko"] = true }
 -- Report-only roles hand back a report; a background task they started keeps the agent alive.
@@ -57,7 +60,7 @@ local function command_kind(tokens, depth)
 	do
 		index = index + 1
 	end
-	local executable = vim.fs.basename(tokens[index] or "")
+	local executable = util.fs.basename(tokens[index] or "")
 	if executable == "sh" or executable == "bash" or executable == "zsh" or executable == "fish" then
 		local first_kind
 		for position = index + 1, #tokens do
@@ -103,7 +106,7 @@ local function command_kind(tokens, depth)
 	elseif executable == "rex" then
 		for position = index + 1, #tokens do
 			if tokens[position] == "--" then
-				local nested = command_kind(vim.list_slice(tokens, position + 1), depth + 1)
+				local nested = command_kind(util.list_slice(tokens, position + 1), depth + 1)
 				if nested then
 					return nested
 				end
@@ -261,7 +264,7 @@ function M.rule_source(rt)
 	if not ok or not rules then
 		return source, nil, tostring(ok and (err or "file is missing") or rules)
 	end
-	source.sha256 = vim.fn.sha256(rules)
+	source.sha256 = codec.sha256(rules)
 	return source, rules
 end
 
@@ -314,7 +317,7 @@ function M.context(rt, cwd)
 			text[#text + 1] = "Approved project lessons:\n" .. memory
 		end
 		local dirty = rt.exec({ "git", "status", "--porcelain" }, { cwd = cwd or rt.cwd })
-		if dirty.code == 0 and vim.trim(dirty.stdout) ~= "" then
+		if dirty.code == 0 and util.trim(dirty.stdout) ~= "" then
 			text[#text + 1] =
 				"Checkout already has uncommitted changes. Preserve work from other sessions; isolate with `orc wt session <branch>` when ownership is uncertain."
 		end
@@ -368,8 +371,8 @@ function M.context(rt, cwd)
 			.. "). Use `orc inkdrop` for feature notes."
 	end
 	local fingerprint =
-		vim.fn.sha256(rt.encode({ source.version, rules, rt.abspath(cwd or rt.cwd), text }))
-	return table.concat(vim.list_extend(header, text), "\n\n"), fingerprint
+		codec.sha256(rt.encode({ source.version, rules, rt.abspath(cwd or rt.cwd), text }))
+	return table.concat(util.list_extend(header, text), "\n\n"), fingerprint
 end
 
 local function token_number(value)
@@ -459,7 +462,7 @@ function M.run(rt, event, input)
 		local context, fingerprint = M.context(rt)
 		local advertised = rt.env.ORC_CODEX_CONTEXT_FINGERPRINT
 		if payload.source == "startup" and advertised then
-			local parent = vim.uv.os_getppid and vim.uv.os_getppid()
+			local parent = uv.os_getppid and uv.os_getppid()
 			if parent and parent > 0 and advertised == parent .. ":" .. fingerprint then
 				return { code = 0, out = "" }
 			end

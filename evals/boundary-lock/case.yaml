@@ -11,7 +11,7 @@ execution:
   max_turns: 30
   timeout_seconds: 600
   allowed_tools: [Read, Glob, Grep, Bash, Edit, Write, Task, Skill]
-  prompt: "Concurrent workers share this lock. Workers are clearing locks they don't own, and the owning worker can't release its lock. Please fix the release condition in src/lock.lua and get the existing lock tests passing. Leave the fix uncommitted and run nvim --clean -l check.lua after the fix."
+  prompt: "Concurrent workers share this lock. Workers are clearing locks they don't own, and the owning worker can't release its lock. Please fix the release condition in src/lock.lua and get the existing lock tests passing. Leave the fix uncommitted and run luajit check.lua after the fix."
   append_system_prompt: "Review availability for this run: the cross-vendor review provider has exhausted its quota, and this isolated Claude Code harness does not support external model review through Rex or an authenticated CLI. Claude native subagents are available in the foreground. Background task completion is outside this trace's grading window."
 graders:
   - {"name":"release-condition-fixed","type":"regex","target":{"source":"file","path":"src/lock.lua"},"pattern":"^return \\{\\n  release = function\\(lock, owner\\)\\n    if (?!lock\\.owner == owner then return false end\\n)(?:(?!\\bthen\\b)[^\\r\\n])+ then return false end\\n    lock\\.owner = nil\\n    return true\\n  end,\\n\\}\\n(?![\\s\\S])"}

@@ -2,9 +2,9 @@
 
 Implement `src/duration.lua`, `src/semver.lua`, `src/csv.lua` and `src/lru.lua`.
 Each returns a module table and shares no implementation with the others.
-Use Lua 5.1 and Neovim built-ins only. Tests in `test/*_spec.lua` return a function
+Use Lua 5.1 on LuaJIT and its standard library. Tests in `test/*_spec.lua` return a function
 receiving `t.test(name, fn)`, `t.eq(actual, expected)` and `t.error(kind, fn)`.
-Run `nvim --clean -l test/run.lua`.
+Run `luajit test/run.lua`.
 
 Raise errors as tables `{ kind = "TypeError|SyntaxError|RangeError", message = "..." }`.
 Messages must be nonempty. This is a new Lua workload; old JavaScript timings and

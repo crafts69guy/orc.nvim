@@ -1,12 +1,16 @@
+local codec = require("orc.codec")
 local runtime = require("orc.runtime")
+local support = require("test.support.harness")
+local util = require("orc.util")
+local uv = require("luv")
 local workers = require("orc.workers")
 
 ---@param checkout_name? string
 local function fake(checkout_name)
-	local root = assert(vim.uv.fs_realpath(Test.temp()))
+	local root = assert(uv.fs_realpath(Test.temp()))
 	if checkout_name then
 		root = root .. "/" .. checkout_name
-		assert(vim.uv.fs_mkdir(root, 448))
+		assert(uv.fs_mkdir(root, 448))
 	end
 	local rt = runtime.new({
 		cwd = root,
@@ -61,23 +65,34 @@ local function fake(checkout_name)
 	function state.store(record)
 		rt.write(assert(state.file()), rt.encode(record))
 	end
+	function state.runner_env()
+		rt.env.ORC_WORKER_FILE, rt.env.REX_BLOCK = state.file(), "block:worker"
+		for _, arg in ipairs(state.layout.block.options.command) do
+			local run_id = arg:match("^ORC_WORKER_RUN_ID=(.+)$")
+			if run_id then
+				rt.env.ORC_WORKER_RUN_ID = run_id
+				return
+			end
+		end
+		error("exec launch is missing its run ID")
+	end
 	function state.hook(event, extra, env)
 		local record = assert(state.record())
-		local worker_rt = vim.tbl_extend("force", {}, rt, {
-			env = vim.tbl_extend("force", {}, rt.env, {
+		local worker_rt = util.tbl_extend("force", {}, rt, {
+			env = util.tbl_extend("force", {}, rt.env, {
 				ORC_ROLE = record.role or "implementer",
 				ORC_WORKER_FILE = rt.path(
 					root,
 					".orc",
 					"workers",
-					vim.fn.sha256(record.path .. "\0" .. record.task) .. ".json"
+					codec.sha256(record.path .. "\0" .. record.task) .. ".json"
 				),
 				REX_BLOCK = record.blockId,
 			}, env or {}),
 		})
 		return workers.event(
 			worker_rt,
-			vim.tbl_extend(
+			util.tbl_extend(
 				"force",
 				{ hook_event_name = event, prompt = "[orc-run:" .. record.runId .. "] work" },
 				extra or {}
@@ -166,7 +181,7 @@ local function fake(checkout_name)
 				if not state.blocksMissing then
 					blocks[1] = { block_id = "block:main", host_id = state.anchorHost or "host" }
 					if not state.workerHidden then
-						blocks[2] = vim.tbl_extend("force", {
+						blocks[2] = util.tbl_extend("force", {
 							block_id = "block:worker",
 							window_id = "window:worker",
 							host_id = state.blockHost or "host",
@@ -233,6 +248,9 @@ local function fake(checkout_name)
 				if state.ack then
 					state.ack = false
 					state.hook("UserPromptSubmit")
+				end
+				if state.processReply then
+					return response(state.processReply)
 				end
 				return response({
 					child = state.childOverride or state.noChild and rt.null or {
@@ -308,6 +326,9 @@ local function fake(checkout_name)
 			stop = function()
 				state.stopped = state.stopped + 1
 			end,
+			running = function()
+				return false
+			end,
 		}
 	end
 	function state.start(extra)
@@ -320,12 +341,12 @@ local function fake(checkout_name)
 			"--brief",
 			root .. "/brief.md",
 		}
-		vim.list_extend(args, extra or {})
+		util.list_extend(args, extra or {})
 		return workers.run(rt, args)
 	end
 	function state.run(command, extra)
 		local args = { command, "task", "--path", root }
-		vim.list_extend(args, extra or {})
+		util.list_extend(args, extra or {})
 		return workers.run(rt, args)
 	end
 	function state.report(status, runId, validation)
@@ -364,7 +385,7 @@ Test.test("workers symlink paths share one canonical record for start wait and c
 		return exec(argv, opts)
 	end
 	local alias = Test.temp() .. "/checkout"
-	assert(vim.uv.fs_symlink(rt.cwd, alias, { dir = true }))
+	assert(uv.fs_symlink(rt.cwd, alias, { dir = true }))
 	local started = workers.run(rt, {
 		"start",
 		"feature",
@@ -407,7 +428,9 @@ Test.test("workers here refuses a recorded error until the failed worker is clos
 	Test.eq(refused.code, 1)
 	Test.eq(state.created, 1)
 	assert(refused.result.stderr:find("close the existing pair worker first", 1, true))
-	local close = "orc pane close task --path " .. vim.fn.shellescape(rt.cwd) .. " --no-review"
+	local close = "orc pane close task --path "
+		.. ("'" .. rt.cwd:gsub("'", "'\\''") .. "'")
+		.. " --no-review"
 	assert(refused.result.stderr:find(close, 1, true))
 	assert(refused.result.stderr:find("its pane is gone, use --force", 1, true))
 	Test.eq(state.run("close").result.status, "not-reviewed")
@@ -510,7 +533,11 @@ Test.test("workers reject subdirectories and allow here starts in another checko
 end)
 
 Test.test("workers precheck failure tails output without creating a pane or record", function()
-	for _, code in ipairs({ 0, 7 }) do
+	for _, case in ipairs({
+		{ code = 0, signal = 0, exit = 0 },
+		{ code = 7, signal = 0, exit = 7 },
+		{ code = 0, signal = 15, exit = 143 },
+	}) do
 		local rt, state = fake()
 		local exec = rt.exec
 		rt.env.SHELL = "fish"
@@ -522,24 +549,238 @@ Test.test("workers precheck failure tails output without creating a pane or reco
 				for i = 1, 45 do
 					lines[i] = tostring(i)
 				end
-				return { code = code, stdout = table.concat(lines, "\n") .. "\n", stderr = "failure\n" }
+				return {
+					code = case.code,
+					signal = case.signal,
+					stdout = table.concat(lines, "\n") .. "\n",
+					stderr = "failure\n",
+				}
 			end
 			return exec(argv, opts)
 		end
 		local response = state.start({ "--precheck", "verify prerequisite" })
 		Test.eq(response.code, 0)
-		if code == 0 then
+		if case.exit == 0 then
 			Test.eq(state.created, 1)
 		else
 			Test.eq(response.result.status, "precheck-failed")
-			Test.eq(response.result.exitCode, 7)
-			Test.eq(#vim.split(response.result.output, "\n"), 40)
+			Test.eq(response.result.exitCode, case.exit)
+			Test.eq(#util.split(response.result.output, "\n"), 40)
 			assert(response.result.output:match("^7\n"))
 			assert(response.result.output:match("failure$"))
 			Test.eq(state.created, 0)
 			Test.eq(state.record(), nil)
 		end
 	end
+end)
+
+Test.test("workers wait reaps Rex streams before replacing or returning", function()
+	for _, timeout in ipairs({ "0", "251", "1000" }) do
+		local reconnect = timeout == "1000"
+		local rt, state = fake()
+		state.ack = true
+		assert(state.start().code == 0)
+		local streams, pumps = {}, 0
+		rt.stream = function(_, opts, on_data)
+			local old = streams[#streams]
+			assert(not old or not old.running, "replacement started with a live Rex stream")
+			local stream =
+				{ running = true, stops = 0, ticks = 0, notify = assert(opts.on_exit), event = on_data }
+			streams[#streams + 1] = stream
+			return {
+				stop = function()
+					stream.stops = stream.stops + 1
+				end,
+				running = function()
+					return stream.running
+				end,
+			}
+		end
+		local function notify(stream)
+			assert(not stream.notified)
+			stream.notified = true
+			stream.notify({
+				code = 1,
+				signal = 0,
+				stdout = "",
+				stderr = "kill denied",
+				stop_error = "kill denied",
+			})
+		end
+		state.on_sleep(function()
+			pumps = pumps + 1
+			assert(pumps <= 8, "wait did not finish after the Rex stream exited")
+			local stream = streams[#streams]
+			if stream.stops > 0 then
+				Test.eq(stream.stops, 1)
+				stream.ticks = stream.ticks + 1
+				if not stream.notified then
+					notify(stream)
+				elseif stream.ticks == 2 then
+					stream.running = false
+				end
+			elseif #streams == 1 then
+				notify(stream)
+			else
+				state.native = "blocked"
+				stream.event('{"type":"block_event"}\n')
+			end
+		end)
+		local response = state.run("wait", { "--timeout", timeout })
+		assert(response.code == 0, response.result.stderr)
+		Test.eq(response.result.state, reconnect and "blocked" or "timeout")
+		Test.eq(#streams, reconnect and 2 or 1)
+		for _, stream in ipairs(streams) do
+			Test.eq(stream.stops, 1)
+			assert(not stream.running, "wait returned with a live Rex stream")
+		end
+	end
+end)
+
+local function expect_quiet_reconnect(disconnect_at, drain_pumps, timeout, late_ack)
+	local rt, state = fake()
+	state.ack = not late_ack
+	assert(state.start().code == 0)
+	local opened, drained, stopping, retired = 0, 0, false, false
+	local disconnect
+	rt.stream = function(_, opts)
+		opened = opened + 1
+		if opened == 1 then
+			disconnect = assert(opts.on_exit)
+			return {
+				stop = function()
+					stopping = true
+				end,
+				running = function()
+					return not retired
+				end,
+			}
+		end
+		assert(retired, "replacement started with a live Rex stream")
+		return {
+			stop = function() end,
+			running = function()
+				return false
+			end,
+		}
+	end
+	state.on_sleep(function()
+		if state.clock == disconnect_at then
+			assert(disconnect)({
+				code = 1,
+				signal = 0,
+				stdout = "",
+				stderr = "kill denied",
+				stop_error = "kill denied",
+			})
+		elseif stopping and not retired then
+			drained = drained + 1
+			if late_ack and drained == 1 then
+				Test.eq(state.hook("UserPromptSubmit").code, 0)
+			end
+			if drained == drain_pumps then
+				state.native = "blocked"
+				retired = true
+			end
+		end
+	end)
+	local response = state.run("wait", { "--timeout", timeout })
+	assert(response.code == 0, response.result.stderr)
+	Test.eq(response.result.state, "blocked")
+	Test.eq(state.record().acknowledged, true)
+	Test.eq(drained, drain_pumps)
+	Test.eq(opened, 2)
+end
+
+Test.test("workers wait resnapshots after reconnect without a Rex event", function()
+	expect_quiet_reconnect(250, 3, "400")
+end)
+
+Test.test(
+	"workers wait rereads acknowledgment after reconnect drains across its deadline",
+	function()
+		expect_quiet_reconnect(59750, 26, "61000", true)
+	end
+)
+
+Test.test("workers wait bounds acknowledgment across repeated disconnects", function()
+	local rt, state = fake()
+	local started = state.start()
+	Test.eq(started.code, 0)
+	local failure = { code = 1, signal = 0, stdout = "", stderr = "disconnected" }
+	local stream = rt.stream
+	rt.stream = function(...)
+		local handle = stream(...)
+		if state.streams == 1 then
+			handle.running = function()
+				return state.clock < 60010
+			end
+		else
+			assert(state.clock >= 60010, "replacement started with a live Rex stream")
+		end
+		return handle
+	end
+	local exec = rt.exec
+	rt.exec = function(argv, opts)
+		if state.streams > 1 and argv[2] == "block" and argv[8] == "process" then
+			rt.sleep(25)
+			assert(state.onExit)(failure)
+		end
+		return exec(argv, opts)
+	end
+	state.on_sleep(function()
+		if state.clock == 59750 then
+			assert(state.onExit)(failure)
+		end
+	end)
+	local response = state.run("wait", { "--timeout", "120000" })
+	assert(response.code == 0, response.result.stderr)
+	Test.eq(response.result.state, "unacknowledged")
+	Test.eq(response.result.runId, started.result.runId)
+	Test.eq(state.clock, 60035)
+	Test.eq(state.streams, 2)
+	Test.eq(state.stopped, state.streams)
+end)
+
+Test.test("workers wait reconnects before polling when a replacement disconnects", function()
+	local rt, state = fake()
+	state.ack = true
+	Test.eq(state.start().code, 0)
+	local failure = { code = 1, signal = 0, stdout = "", stderr = "disconnected" }
+	local stream = rt.stream
+	rt.stream = function(...)
+		local handle = stream(...)
+		if state.streams == 1 then
+			handle.running = function()
+				return state.clock < 280
+			end
+		elseif state.streams == 2 then
+			Test.eq(state.clock, 280)
+		elseif state.streams == 3 then
+			state.exitCode = 0
+		end
+		return handle
+	end
+	local exec = rt.exec
+	rt.exec = function(argv, opts)
+		if state.streams == 2 and argv[2] == "block" and argv[8] == "process" then
+			rt.sleep(25)
+			assert(state.onExit)(failure)
+		end
+		return exec(argv, opts)
+	end
+	state.on_sleep(function()
+		if state.clock == 250 then
+			assert(state.onExit)(failure)
+		end
+	end)
+	local response = state.run("wait", { "--timeout", "400" })
+	assert(response.code == 0, response.result.stderr)
+	Test.eq(response.result.state, "exited")
+	Test.eq(state.record().exitCode, 0)
+	Test.eq(state.clock, 305)
+	Test.eq(state.streams, 3)
+	Test.eq(state.stopped, state.streams)
 end)
 
 Test.test("workers precheck uses sh syntax regardless of the configured shell", function()
@@ -688,28 +929,27 @@ Test.test("workers command hints preserve a checkout path across shells", functi
 	Test.eq(state.start().code, 0)
 	state.hook("UserPromptSubmit")
 	state.report()
-	Test.replace(vim.o, "shell", "fish", function()
-		local answer = state.run("wait", { "--until", "report", "--timeout", "0" }).result
-		local review = assert(answer.next:match("orc pane review task %-%-path (.-); or "))
-		state.instance = "restarted"
-		local refused = state.run("close").result.stderr
-		local close = assert(refused:match("orc pane close task %-%-path (.-) %-%-force"))
-		for _, shell in ipairs({
-			{ "sh" },
-			{ "bash", "--noprofile", "--norc" },
-			{ "zsh", "-f" },
-			{ "fish", "--no-config" },
-		}) do
-			if shell[1] == "sh" or vim.fn.executable(shell[1]) == 1 then
-				for _, path in ipairs({ review, close }) do
-					local argv = vim.list_extend(vim.deepcopy(shell), { "-c", "printf '%s\\n' " .. path })
-					local result = vim.system(argv, { env = { BASH_ENV = "", ENV = "" } }):wait()
-					assert(result.code == 0, shell[1] .. ": " .. (result.stderr or ""))
-					Test.eq(result.stdout, rt.cwd .. "\n")
-				end
+	local real = runtime.new()
+	local answer = state.run("wait", { "--until", "report", "--timeout", "0" }).result
+	local review = assert(answer.next:match("orc pane review task %-%-path (.-); or "))
+	state.instance = "restarted"
+	local refused = state.run("close").result.stderr
+	local close = assert(refused:match("orc pane close task %-%-path (.-) %-%-force"))
+	for _, shell in ipairs({
+		{ "sh" },
+		{ "bash", "--noprofile", "--norc" },
+		{ "zsh", "-f" },
+		{ "fish", "--no-config" },
+	}) do
+		if shell[1] == "sh" or util.exepath(shell[1], real.cwd, real.env.PATH) then
+			for _, path in ipairs({ review, close }) do
+				local argv = util.list_extend(util.deepcopy(shell), { "-c", "printf '%s\\n' " .. path })
+				local result = real.exec(argv, { env = { BASH_ENV = "", ENV = "" } })
+				assert(result.code == 0 and result.signal == 0, shell[1] .. ": " .. (result.stderr or ""))
+				Test.eq(result.stdout, rt.cwd .. "\n")
 			end
 		end
-	end)
+	end
 end)
 
 Test.test("workers wait JSON exposes a complete command argv and omits incomplete hints", function()
@@ -757,11 +997,11 @@ Test.test("workers replay wait command hints for task names starting with a dash
 	local wait = cli.run(rt, { "pane", "wait", "--path", rt.cwd, "--timeout", "0", "--", "-task" })
 	Test.eq(wait.code, 0)
 	local answer = rt.decode(wait.out)
-	local replayed = cli.run(rt, vim.list_slice(answer.nextArgv, 2))
+	local replayed = cli.run(rt, util.list_slice(answer.nextArgv, 2))
 	assert(replayed.code == 0, replayed.result.stderr)
 	Test.eq(replayed.result.sent, true)
 	local target = assert(answer.next:match("orc pane review (.-); or "))
-	local result = vim.system({ "sh", "-c", "printf '%s\\n' " .. target }):wait()
+	local result = runtime.new().exec({ "sh", "-c", "printf '%s\\n' " .. target })
 	Test.eq({ result.code, result.stdout }, { 0, "--path\n" .. rt.cwd .. "\n--\n-task\n" })
 	assert(answer.next:find(" --review <new-file> [--prompt <file>] -- -task", 1, true))
 	assert(answer.next:find(" --review <saved report> -- -task", 1, true))
@@ -828,7 +1068,7 @@ Test.test(
 Test.test("workers launch persists exact ownership and native codex sandbox", function()
 	local rt, state = fake()
 	local result = state.start()
-	assert(result.code == 0, vim.inspect(result))
+	assert(result.code == 0, support.describe(result))
 	Test.eq(result.result.status, "unconfirmed")
 	Test.eq(state.created, 1)
 	Test.eq(state.method, "session.new_window")
@@ -908,7 +1148,7 @@ Test.test("workers exec prompts request blocked instead of needs-context", funct
 	state.processName, state.app = "nvim", "orc"
 	Test.eq(state.start({ "--transport", "exec" }).code, 0)
 	local file = state.file()
-	rt.env.ORC_WORKER_FILE, rt.env.REX_BLOCK = file, state.record().blockId
+	state.runner_env()
 	with_exec_runner(function(_, launch)
 		local prompt = assert(launch.argv[#launch.argv]:match("If you need an answer to continue.*"))
 		assert(not prompt:find("needs-context", 1, true), "exec prompt offers needs-context")
@@ -924,8 +1164,17 @@ Test.test(
 	function()
 		local rt, state = fake()
 		state.processName, state.app = "nvim", "orc"
+		state.pid = uv.os_getpid()
 		rt.env.APP_SECRET = "synthetic-secret"
 		Test.eq(state.start({ "--transport", "exec" }).code, 0)
+		Test.eq({ state.record().blockId, state.record().process }, { "block:worker", nil })
+		state.runner_env()
+		with_exec_runner(function()
+			Test.eq(state.start({ "--transport", "exec" }).code, 0)
+			return { code = 0, out = "", err = "" }
+		end, function()
+			Test.eq(workers.worker_run(rt, state.file()).code, 0)
+		end)
 		local record = state.record()
 		Test.eq(record.transport, "exec")
 		Test.eq(
@@ -949,7 +1198,7 @@ Test.test(
 		Test.eq(record.process.name, "nvim")
 		local command = state.layout.block.options.command
 		Test.eq(
-			vim.list_slice(command, #command - 2),
+			util.list_slice(command, #command - 2),
 			{ rt.path(rt.root, "bin", "orc"), "worker-run", state.file() }
 		)
 		assert(not table.concat(command, " "):find("synthetic-secret", 1, true))
@@ -977,6 +1226,93 @@ Test.test("workers wait routes an exec needs-context report to a TUI worker", fu
 	Test.eq({ answer.evidence, answer.status }, { true, "needs-context" })
 	assert(answer.next:find("new TUI worker", 1, true))
 	assert(not answer.next:find("pane prompt", 1, true))
+end)
+
+Test.test("workers wait ignores provisional Exec completion", function()
+	for _, native in ipairs({ "done", "idle" }) do
+		local _, state = fake()
+		state.processName, state.app = "luajit", "orc"
+		Test.eq(state.start({ "--transport", "exec" }).code, 0)
+		local record = state.record()
+		record.process = { pid = state.pid, name = state.processName, path = "/bin/luajit" }
+		state.store(record)
+		state.hook("UserPromptSubmit")
+		state.report()
+		state.hook("Stop")
+		state.native = native
+
+		local early = state.run("wait", { "--until", "report", "--timeout", "0" }).result
+		Test.eq({ early.state, early.evidence, early.report }, { native, true, record.report })
+		Test.eq(state.record().execFinished, nil)
+
+		state.on_sleep(function()
+			state.exitCode = 1
+			state.onEvent('{"type":"block_event"}\n')
+		end)
+		local response = state.run("wait", { "--timeout", "400" }).result
+		Test.eq({ response.state, response.evidence }, { "error", true })
+		Test.eq(state.record().exitCode, 1)
+		Test.eq(state.record().execFinished, nil)
+	end
+end)
+
+Test.test("workers wait sees durable Exec completion without a Rex event", function()
+	for _, case in ipairs({
+		{ code = 0, state = "exited" },
+		{ code = 9, state = "error" },
+		{ code = 1, state = "rate-limited", rateLimited = true },
+	}) do
+		local rt, state = fake()
+		state.processName, state.app, state.pid = "luajit", "orc", uv.os_getpid()
+		Test.eq(state.start({ "--transport", "exec" }).code, 0)
+		state.runner_env()
+		state.hook("UserPromptSubmit")
+		state.report()
+		state.hook("Stop")
+		state.native = "done"
+		local record = state.record()
+		local file = state.file()
+		local lock = file .. ".state.lock"
+
+		with_exec_runner(function(_, _, _, update)
+			local saved, lock_attempted
+			state.on_sleep(function()
+				if state.clock == 250 then
+					Test.eq(state.record().state, "done")
+					update({ execFinished = true, exitCode = case.code, rateLimited = case.rateLimited })
+					if case.rateLimited then
+						local legacy = state.record()
+						legacy.state = "done"
+						state.store(legacy)
+					end
+					saved = assert(rt.read(file))
+					assert(rt.mkdir_lock(lock))
+					state.on_lock(function()
+						lock_attempted = true
+					end)
+					state.processFail = true
+				elseif state.clock == 900 then
+					rt.rmdir(lock)
+				end
+			end)
+			local response = state.run("wait", { "--timeout", "400" })
+			Test.eq(response.code, 0)
+			Test.eq(
+				{ response.result.state, response.result.evidence, response.result.report },
+				{ case.state, true, record.report }
+			)
+			Test.eq(response.result.runId, record.runId)
+			Test.eq(state.record().exitCode, case.code)
+			Test.eq(state.clock, 250)
+			Test.eq(lock_attempted, nil)
+			Test.eq(rt.exists(lock), true)
+			Test.eq(rt.read(file), saved)
+			rt.rmdir(lock)
+			return { code = case.code, out = "", err = "" }
+		end, function()
+			Test.eq(workers.worker_run(rt, state.file()).code, case.code)
+		end)
+	end
 end)
 
 Test.test("workers reject unsupported transports before creating a block", function()
@@ -1036,19 +1372,25 @@ Test.test("workers exec runner persists metadata with hook evidence and terminal
 	for _, code in ipairs({ 0, 9 }) do
 		local rt, state = fake()
 		state.processName, state.app = "nvim", "orc"
+		state.pid = uv.os_getpid()
 		state.start({ "--transport", "exec", "--role", "scoper" })
 		local record = state.record()
-		rt.env.ORC_WORKER_FILE, rt.env.REX_BLOCK = state.file(), record.blockId
+		state.runner_env()
 		with_exec_runner(function(_, launch, log, update)
 			Test.eq(log, rt.path(rt.cwd, ".orc", "runs", record.runId .. ".jsonl"))
 			Test.eq(
-				vim.list_slice(launch.argv, 1, 6),
+				util.list_slice(launch.argv, 1, 6),
 				{ "codex", "--no-daemon", "exec", "--json", "--sandbox", "read-only" }
 			)
 			assert(launch.argv[#launch.argv]:find("[orc-run:" .. record.runId .. "]", 1, true))
 			assert(launch.argv[#launch.argv]:find("Do not modify files", 1, true))
 			state.hook("UserPromptSubmit")
+			state.on_lock(function()
+				state.hook("PermissionRequest")
+				Test.eq(state.start().code, 0)
+			end)
 			update({ threadId = "abc", usage = { input_tokens = 42 } })
+			Test.eq({ state.record().hookState, state.record().process.pid }, { "blocked", state.pid })
 			state.hook("Stop", {
 				last_assistant_message = "Run: "
 					.. record.runId
@@ -1059,7 +1401,6 @@ Test.test("workers exec runner persists metadata with hook evidence and terminal
 		end, function()
 			Test.eq(workers.worker_run(rt, state.file()).code, code)
 		end)
-		state.exitCode = code
 		local response = state.run("wait", { "--timeout", "0" })
 		Test.eq(response.code, 0)
 		Test.eq(response.result.state, code == 0 and "exited" or "error")
@@ -1072,9 +1413,85 @@ Test.test("workers exec runner persists metadata with hook evidence and terminal
 		Test.eq(state.record().exitCode, code)
 		Test.eq(state.record().hookState, "idle")
 		Test.eq(rt.exists(state.file() .. "." .. record.runId .. ".exec.lock"), false)
+		state.exitCode = code
 		Test.eq(state.run("close").code, 0)
 		Test.eq(state.record().state, "closed")
 	end
+end)
+
+Test.test("workers exec hook preserves a pin committed after the hook read", function()
+	local rt, state = fake()
+	state.processName, state.app, state.pid = "nvim", "orc", uv.os_getpid()
+	Test.eq(state.start({ "--transport", "exec" }).code, 0)
+	local before = state.record()
+	Test.eq(before.process, nil)
+	state.runner_env()
+	with_exec_runner(function()
+		state.on_lock(function()
+			Test.eq(state.start().code, 0)
+			Test.eq(state.record().process.pid, state.pid)
+		end)
+		Test.eq(state.hook("PermissionRequest").code, 0)
+		local record = state.record()
+		Test.eq({ record.runId, record.blockId, record.windowId }, {
+			before.runId,
+			"block:worker",
+			"window:worker",
+		})
+		Test.eq(record.process, { pid = state.pid, name = "nvim", path = "/bin/nvim" })
+		Test.eq({ record.state, record.hookState }, { "blocked", "blocked" })
+		return { code = 0, out = "", err = "" }
+	end, function()
+		Test.eq(workers.worker_run(rt, state.file()).code, 0)
+	end)
+end)
+
+Test.test("workers exec metadata ignores a concurrent force close of the same run", function()
+	local rt, state = fake()
+	Test.eq(state.start({ "--transport", "exec" }).code, 0)
+	state.runner_env()
+	local file, closed = state.file(), nil
+	with_exec_runner(function(_, _, _, update)
+		update({ threadId = "before-close" })
+		state.on_lock(function()
+			local calls = #state.calls
+			Test.eq(state.run("close", { "--force" }).result.status, "closed")
+			for _, call in ipairs(util.list_slice(state.calls, calls + 1)) do
+				Test.eq(call.argv[1], "git")
+			end
+			closed = assert(rt.read(file))
+		end)
+		update({ usage = { input_tokens = 42 } })
+		update({ execFinished = true, exitCode = 0 })
+		return { code = 0, out = "", err = "" }
+	end, function()
+		Test.eq(workers.worker_run(rt, file).code, 0)
+	end)
+	Test.eq(rt.read(file), assert(closed))
+	Test.eq({ state.record().state, state.record().threadId }, { "closed", "before-close" })
+	Test.eq(state.closed, {})
+end)
+
+Test.test("workers exec direct pin and live close require the Rex checkout", function()
+	local rt, state = fake()
+	state.processName, state.app, state.pid = "nvim", "orc", uv.os_getpid()
+	state.processCwd = "/"
+	Test.eq(state.start({ "--transport", "exec" }).code, 0)
+	state.runner_env()
+	with_exec_runner(function()
+		Test.eq(state.start().result.state, "unknown")
+		Test.eq(state.record().process, nil)
+		local refused = state.run("close", { "--no-review" })
+		Test.eq(refused.code, 1)
+		assert(refused.result.stderr:find("process changed; refusing to close block", 1, true))
+		Test.eq(state.closed, {})
+		state.processCwd = rt.cwd
+		Test.eq(state.start().result.state, "working")
+		Test.eq(state.record().process.pid, state.pid)
+		return { code = 0, out = "", err = "" }
+	end, function()
+		Test.eq(workers.worker_run(rt, state.file()).code, 0)
+	end)
 end)
 
 Test.test("workers retry a lost create without replay while the exec runner waits", function()
@@ -1082,6 +1499,7 @@ Test.test("workers retry a lost create without replay while the exec runner wait
 	local args = { "--transport", "exec", "--here" }
 	state.lostCreate, state.workerHidden = true, true
 	state.processName = "nvim"
+	state.pid = uv.os_getpid()
 	local first = state.start(args)
 	Test.eq(first.code, 1)
 	assert(first.result.stderr:find("create reply was lost", 1, true))
@@ -1089,7 +1507,7 @@ Test.test("workers retry a lost create without replay while the exec runner wait
 	local pending = state.record()
 	Test.eq(pending.blockId, nil)
 	Test.eq(state.createAttempts, 1)
-	rt.env.ORC_WORKER_FILE, rt.env.REX_BLOCK = state.file(), "block:worker"
+	state.runner_env()
 	state.on_sleep(function()
 		if state.clock > 10000 then
 			state.workerHidden = false
@@ -1113,6 +1531,125 @@ Test.test("workers retry a lost create without replay while the exec runner wait
 	Test.eq(state.closed, {})
 end)
 
+Test.test("workers recover standalone exec after Rex omits its create reply", function()
+	for _, failure in ipairs({ "lostCreate", "noBlock" }) do
+		local rt, state = fake()
+		local args = { "--transport", "exec" }
+		state.lostCreate = failure == "lostCreate" or nil
+		state.noBlock = failure == "noBlock" or nil
+		state.workerHidden = true
+		state.childOverride = {
+			pid = uv.os_getpid(),
+			name = "luajit-2.1.1795877850",
+			path = "/opt/homebrew/Cellar/luajit/2.1.1795877850/bin/luajit-2.1.1795877850",
+			argv0 = "luajit",
+			cwd = rt.cwd,
+		}
+		state.app = "orc"
+		Test.eq(state.start(args).code, 1)
+		local pending = state.record()
+		Test.eq(pending.blockId, nil)
+		rt.env.ORC_WORKER_FILE, rt.env.REX_BLOCK = state.file(), "block:worker"
+		rt.env.ORC_WORKER_RUN_ID = pending.runId
+		state.on_sleep(function()
+			state.on_sleep(nil)
+			state.workerHidden = false
+			local recovered = state.start(args)
+			assert(recovered.code == 0, recovered.result.stderr)
+			Test.eq({ recovered.result.pane, recovered.result.runId }, { "block:worker", pending.runId })
+		end)
+		with_exec_runner(function()
+			Test.eq(state.record().process.pid, state.childOverride.pid)
+			return { code = 0, out = "", err = "" }
+		end, function()
+			Test.eq(workers.worker_run(rt, state.file()).code, 0)
+		end)
+		Test.eq(state.createAttempts, 1)
+		state.childOverride.pid = state.childOverride.pid + 1
+		Test.eq(state.run("close", { "--no-review" }).code, 1)
+		Test.eq(state.closed, {})
+	end
+end)
+
+Test.test("workers reject mismatched exec readiness and discard it on launch timeout", function()
+	for _, mismatch in ipairs({ "pid", "blockId", "runId", "cwd", "host", "server", "duplicate" }) do
+		local rt, state = fake()
+		local args = { "--transport", "exec" }
+		state.noBlock, state.workerHidden = true, true
+		state.processName, state.pid = "luajit-2.1.1795877850", uv.os_getpid()
+		Test.eq(state.start(args).code, 1)
+		local pending = state.record()
+		state.runner_env()
+		local lock = state.file() .. "." .. pending.runId .. ".exec.lock"
+		state.workerHidden = false
+		local foreign = state.start(args)
+		Test.eq(foreign.code, 1)
+		assert(foreign.result.stderr:find("process does not match", 1, true), foreign.result.stderr)
+		state.on_sleep(function()
+			state.on_sleep(nil)
+			local ready_file = rt.path(lock, "ready.json")
+			local ready = rt.decode((assert(rt.read(ready_file))))
+			if mismatch == "pid" then
+				state.pid = ready.pid + 1
+			elseif mismatch == "blockId" or mismatch == "runId" then
+				ready[mismatch] = "other"
+				rt.write(ready_file, rt.encode(ready))
+			elseif mismatch == "cwd" then
+				state.processCwd = "/"
+			elseif mismatch == "host" then
+				state.blockHost = "remote"
+			elseif mismatch == "server" then
+				state.instance = "other"
+			else
+				state.extraBlock = { block_id = "block:other", label = pending.launchLabel }
+			end
+			local refused = state.start(args)
+			local reason = ({
+				host = "no unique local terminal",
+				server = "identity changed",
+				duplicate = "multiple Rex blocks",
+			})[mismatch] or "process does not match"
+			assert(
+				refused.code == 1 and refused.result.stderr:find(reason, 1, true),
+				refused.result.stderr or ("Rex accepted mismatched " .. mismatch)
+			)
+			Test.eq({ state.record().blockId, state.record().process }, {})
+			state.clock = 60000
+		end)
+		with_exec_runner(function()
+			error("an unbound exec runner started Codex")
+		end, function()
+			Test.raises("Rex block identity mismatch", function()
+				workers.worker_run(rt, state.file())
+			end)
+		end)
+		Test.eq(rt.exists(lock), false)
+		state.pid, state.processCwd, state.blockHost, state.instance, state.extraBlock =
+			uv.os_getpid(), nil, nil, nil, nil
+		Test.eq(state.start(args).code, 1)
+		Test.eq(state.run("close", { "--no-review" }).code, 1)
+		Test.eq({ state.createAttempts, #state.closed }, { 1, 0 })
+	end
+end)
+
+Test.test("workers keep exact process ownership for a previously pinned exec worker", function()
+	local _, state = fake()
+	Test.eq(state.start({ "--transport", "exec" }).code, 0)
+	local record = state.record()
+	record.execHandshake = nil
+	record.process = { pid = 42, name = "nvim", path = "/bin/nvim", script = "/repo/bin/orc" }
+	state.store(record)
+	state.childOverride = util.deepcopy(record.process)
+	state.childOverride.path = "/other/nvim"
+	Test.eq(state.run("close", { "--no-review" }).code, 1)
+	state.childOverride.path, state.childOverride.script = "/bin/nvim", "/other/bin/orc"
+	Test.eq(state.run("close", { "--no-review" }).code, 1)
+	Test.eq(state.closed, {})
+	state.childOverride = record.process
+	Test.eq(state.run("close", { "--no-review" }).code, 0)
+	Test.eq(state.closed, { record.blockId })
+end)
+
 Test.test("workers TUI submit hook survives delayed launch recovery in both harnesses", function()
 	for _, kind in ipairs({ "codex", "claude" }) do
 		local rt, state = fake()
@@ -1126,8 +1663,8 @@ Test.test("workers TUI submit hook survives delayed launch recovery in both harn
 		state.lostCreate, state.workerHidden = true, true
 		Test.eq(state.start(args).code, 1)
 		local pending = state.record()
-		local hook_rt = vim.tbl_extend("force", {}, rt, {
-			env = vim.tbl_extend("force", {}, rt.env, {
+		local hook_rt = util.tbl_extend("force", {}, rt, {
+			env = util.tbl_extend("force", {}, rt.env, {
 				ORC = "1",
 				ORC_ROLE = "implementer",
 				ORC_WORKER_FILE = state.file(),
@@ -1193,6 +1730,28 @@ Test.test("workers preserve confirmed and pending records from before launch lab
 	Test.eq(state.createAttempts, 1)
 end)
 
+Test.test("workers legacy pending exec hints at local close and manual Rex cleanup", function()
+	for _, labeled in ipairs({ true, false }) do
+		local rt, state = fake()
+		local args = { "--transport", "exec" }
+		state.noBlock, state.workerHidden = true, true
+		Test.eq(state.start(args).code, 1)
+		local legacy = state.record()
+		legacy.execHandshake = nil
+		legacy.launchLabel = labeled and legacy.launchLabel or nil
+		state.store(legacy)
+		state.workerHidden = false
+		local retry = state.start(args)
+		Test.eq(retry.code, 1)
+		local hint = retry.result.stderr
+		assert(not hint:find("retry the same orc pane start", 1, true), hint)
+		assert(hint:find("orc pane close task --path " .. rt.cwd .. " --force", 1, true), hint)
+		assert(hint:find("Close any remaining Rex pane manually", 1, true), hint)
+		Test.eq(state.run("close", { "--force" }).result.status, "closed")
+		Test.eq({ state.createAttempts, #state.closed }, { 1, 0 })
+	end
+end)
+
 Test.test(
 	"workers reject ambiguous or wrong launch evidence without creating or closing another pane",
 	function()
@@ -1256,12 +1815,30 @@ Test.test(
 	end
 )
 
+Test.test("workers close a never-pinned exec block with Rex's exited process reply", function()
+	local rt, state = fake()
+	Test.eq(state.start({ "--transport", "exec" }).code, 0)
+	local record = state.record()
+	Test.eq(record.process, nil)
+	Test.eq(rt.exists(state.file() .. "." .. record.runId .. ".exec.lock"), false)
+	local live = state.run("close", { "--no-review" })
+	Test.eq(live.code, 1)
+	assert(live.result.stderr:find("process changed; refusing to close block", 1, true))
+	Test.eq(state.closed, {})
+	state.processReply = { last_exit = { exit_code = 0 }, home = rt.cwd }
+	Test.eq(state.run("close").result.status, "closed")
+	Test.eq(state.closed, { record.blockId })
+	Test.eq(state.record().process, nil)
+end)
+
 Test.test(
 	"workers exec rate limits survive snapshots and hooks and wait suggests the other kind",
 	function()
 		local rt, state = fake()
+		state.processName = "nvim"
 		state.start({ "--transport", "exec" })
 		local record = state.record()
+		record.process = { pid = state.pid, name = "nvim", path = "/bin/nvim" }
 		record.rateLimited, record.execFinished, record.exitCode = true, true, 1
 		state.store(record)
 		state.hook("UserPromptSubmit")
@@ -1339,14 +1916,17 @@ Test.test(
 			state.store(record)
 		end)
 		with_exec_runner(function(_, _, _, update)
-			record.runId = "replacement"
-			state.store(record)
+			state.on_lock(function()
+				record.runId = "replacement"
+				state.store(record)
+			end)
 			update({ threadId = "stale" })
 		end, function()
 			Test.raises("current run changed", function()
 				workers.worker_run(rt, state.file())
 			end)
 		end)
+		Test.eq({ state.record().runId, state.record().threadId }, { "replacement", nil })
 	end
 )
 
@@ -1354,14 +1934,23 @@ Test.test(
 	"workers exec restarts ignore old runner locks and reject a changed launch run",
 	function()
 		local rt, state = fake()
+		state.processName = "nvim"
 		state.start({ "--transport", "exec" })
 		local previous = state.record()
+		previous.process = { pid = state.pid, name = "nvim", path = "/bin/nvim" }
+		state.store(previous)
 		rt.mkdir(state.file() .. "." .. previous.runId .. ".exec.lock")
 		Test.eq(state.run("close").code, 0)
 		Test.eq(state.start({ "--transport", "exec" }).code, 0)
 		local record = state.record()
 		assert(record.runId ~= previous.runId)
-		rt.env.ORC_WORKER_FILE, rt.env.REX_BLOCK = state.file(), record.blockId
+		state.runner_env()
+		rt.env.ORC_WORKER_RUN_ID = previous.runId
+		Test.raises("launch run identity mismatch", function()
+			workers.worker_run(rt, state.file())
+		end)
+		Test.eq(rt.exists(state.file() .. "." .. record.runId .. ".exec.lock"), false)
+		state.runner_env()
 		with_exec_runner(function()
 			return { code = 0, out = "", err = "" }
 		end, function()
@@ -1657,7 +2246,7 @@ Test.test("workers record a sorted MCP allowlist and drop its config on close", 
 	for _, extra in ipairs({ { "--mcp", "a;b" }, { "--mcp", "$(x)" } }) do
 		local args =
 			{ "start", "feature", "task", "--path", rt.cwd, "--brief", rt.path(rt.cwd, "brief.md") }
-		vim.list_extend(args, extra)
+		util.list_extend(args, extra)
 		Test.eq(workers.run(rt, args).code, 1)
 	end
 	Test.eq(state.run("close", { "--mcp", "figma" }).code, 1)
@@ -1683,8 +2272,15 @@ Test.test("workers record a sorted MCP allowlist and drop its config on close", 
 	Test.eq(workers.run(rt, args).code, 0)
 	Test.eq(state.record().mcp, { "Figma Name", "chrome" })
 	local command = state.layout.block.options.command
-	local config = command[vim.fn.index(command, "--mcp-config") + 2]
-	local names = vim.tbl_keys(rt.decode((assert(rt.read(config)))).mcpServers)
+	local config
+	for i, value in ipairs(command) do
+		if value == "--mcp-config" then
+			config = command[i + 1]
+			break
+		end
+	end
+	assert(config, "worker command lacks --mcp-config")
+	local names = util.tbl_keys(rt.decode((assert(rt.read(config)))).mcpServers)
 	table.sort(names)
 	Test.eq(names, { "Figma Name", "chrome" })
 	Test.eq(state.run("close", { "--no-review" }).code, 0)
@@ -1738,7 +2334,7 @@ Test.test("workers prune spans repository worktrees and continues after a failed
 	state.native = "done"
 	local template = state.record()
 	for _, task in ipairs({ "other", "working", "closed" }) do
-		local record = vim.deepcopy(template)
+		local record = util.deepcopy(template)
 		record.task, record.path = task, rt.path(rt.cwd, task)
 		record.report = rt.path(record.path, ".orc", "reports", record.runId .. ".md")
 		rt.mkdir(record.path)
@@ -1748,12 +2344,12 @@ Test.test("workers prune spans repository worktrees and continues after a failed
 		elseif task == "closed" then
 			record.state = "closed"
 		end
-		local name = vim.fn.sha256(record.path .. "\0" .. task) .. ".json"
+		local name = codec.sha256(record.path .. "\0" .. task) .. ".json"
 		rt.write(rt.path(rt.cwd, ".orc", "workers", name), rt.encode(record))
 	end
 	local exec, attempts = rt.exec, 0
 	rt.exec = function(argv, opts)
-		if argv[2] == "api" and vim.tbl_contains(argv, "block.close") then
+		if argv[2] == "api" and util.tbl_contains(argv, "block.close") then
 			attempts = attempts + 1
 			if attempts == 1 then
 				return { code = 1, stdout = "", stderr = "close unavailable" }
@@ -1773,7 +2369,7 @@ Test.test("workers prune spans repository worktrees and continues after a failed
 					worker.root,
 					".orc",
 					"workers",
-					vim.fn.sha256(worker.path .. "\0" .. worker.task) .. ".json.lock"
+					codec.sha256(worker.path .. "\0" .. worker.task) .. ".json.lock"
 				)
 			),
 			false
@@ -1869,8 +2465,10 @@ Test.test("workers wait can resume the same worker after needs-context", functio
 		true,
 		"needs-context",
 	})
-	local prompt = "orc pane prompt task --path " .. vim.fn.shellescape(rt.cwd) .. " --file <answer>"
-	assert(answer.next and answer.next:find(prompt, 1, true), vim.inspect(answer.next))
+	local prompt = "orc pane prompt task --path "
+		.. ("'" .. rt.cwd:gsub("'", "'\\''") .. "'")
+		.. " --file <answer>"
+	assert(answer.next and answer.next:find(prompt, 1, true), support.describe(answer.next))
 	assert(not answer.next:find("pane review", 1, true))
 	assert(not answer.next:find("pane close", 1, true))
 	local file = rt.path(rt.cwd, "answer.md")
@@ -1974,14 +2572,14 @@ Test.test("workers wait reports stalled TUI transcripts without changing worker 
 			local transcript = rt.path(rt.cwd, "transcript.jsonl")
 			rt.write(transcript, "working\n")
 			local old = os.time() - 1800
-			assert(vim.uv.fs_utime(transcript, old, old))
+			assert(uv.fs_utime(transcript, old, old))
 			state.hook("UserPromptSubmit", { transcript_path = transcript })
 			local record = state.record()
 			record.transport = transport or nil
 			state.store(record)
 			local flags = { "--timeout", "0" }
 			if until_report then
-				vim.list_extend(flags, { "--until", "report" })
+				util.list_extend(flags, { "--until", "report" })
 			end
 			local response = state.run("wait", flags)
 			Test.eq(response.code, 0)
@@ -2006,7 +2604,7 @@ Test.test("workers report wait prefers matching evidence over a stalled transcri
 	local transcript = rt.path(rt.cwd, "transcript.jsonl")
 	rt.write(transcript, "working\n")
 	local old = os.time() - 3600
-	assert(vim.uv.fs_utime(transcript, old, old))
+	assert(uv.fs_utime(transcript, old, old))
 	state.hook("UserPromptSubmit", { transcript_path = transcript })
 	state.report("done")
 	local response = state.run("wait", { "--until", "report", "--timeout", "0" })
@@ -2027,14 +2625,14 @@ Test.test(
 			local transcript = rt.path(rt.cwd, "transcript.jsonl")
 			rt.write(transcript, "working\n")
 			local stamp = os.time() - (case == "fresh" and 1790 or 3600)
-			assert(vim.uv.fs_utime(transcript, stamp, stamp))
+			assert(uv.fs_utime(transcript, stamp, stamp))
 			state.hook("UserPromptSubmit", {
 				transcript_path = case == "absent" and "" or transcript,
 			})
 			if case == "missing" then
 				rt.remove(transcript)
 			elseif case == "unreadable" then
-				assert(vim.uv.fs_chmod(transcript, 0))
+				assert(uv.fs_chmod(transcript, 0))
 			elseif case == "idle" then
 				state.hook("Stop")
 				state.native = "idle"
@@ -2044,7 +2642,7 @@ Test.test(
 			end
 			local response = state.run("wait", { "--until", "report", "--timeout", "1000" })
 			if case == "unreadable" then
-				assert(vim.uv.fs_chmod(transcript, 384))
+				assert(uv.fs_chmod(transcript, 384))
 			end
 			Test.eq(response.code, 0)
 			Test.eq(response.result.state, case == "blocked" and "blocked" or "timeout")
@@ -2198,7 +2796,7 @@ Test.test(
 				rt.cwd,
 				".orc",
 				"workers",
-				vim.fn.sha256(record.path .. "\0" .. record.task) .. ".json"
+				codec.sha256(record.path .. "\0" .. record.task) .. ".json"
 			)
 			rt.write(file, rt.encode(record))
 		end)
@@ -2279,7 +2877,7 @@ Test.test(
 					rt.cwd,
 					".orc",
 					"workers",
-					vim.fn.sha256(record.path .. "\0" .. record.task) .. ".json"
+					codec.sha256(record.path .. "\0" .. record.task) .. ".json"
 				),
 				rt.encode(record)
 			)
@@ -2474,7 +3072,7 @@ Test.test("workers grid retiles close and prune from a fresh view", function()
 		local rt, state = fake()
 		local path = rt.path(rt.root, "test", "fixtures", "rex-grid", "view-before-columns.json")
 		local before = rt.decode((assert(rt.read(path))))
-		local after = vim.deepcopy(before)
+		local after = util.deepcopy(before)
 		local layer = after.windows[1].layers[1]
 		table.remove(layer.blocks, 2)
 		local anchor = layer.layout.split.before.split.before.split.before
@@ -2625,7 +3223,7 @@ Test.test("workers grid waits for the Rex session lock before reading the layout
 			rt.env.XDG_CACHE_HOME = nil
 			cache = rt.path(rt.env.HOME, ".cache")
 		end
-		local lock = rt.path(cache, "orc", "rex-layout", vim.fn.sha256(rt.env.REX_SESSION) .. ".lock")
+		local lock = rt.path(cache, "orc", "rex-layout", codec.sha256(rt.env.REX_SESSION) .. ".lock")
 		local reaper = lock .. ".reaper"
 		rt.mkdir(lock)
 		if
@@ -2635,11 +3233,11 @@ Test.test("workers grid waits for the Rex session lock before reading the layout
 			or case == "reclaim-failed"
 		then
 			local old = os.time() - 120
-			assert(vim.uv.fs_utime(lock, old, old))
+			assert(uv.fs_utime(lock, old, old))
 			if case == "stale-reaper" or case == "busy-reaper" then
 				rt.mkdir(reaper)
 				if case == "stale-reaper" then
-					assert(vim.uv.fs_utime(reaper, old, old))
+					assert(uv.fs_utime(reaper, old, old))
 				end
 			elseif case == "reclaim-failed" then
 				local rmdir = rt.rmdir
@@ -2673,22 +3271,18 @@ Test.test("workers grid rechecks a stale layout lock before reclaiming it", func
 	local rt, first = fake()
 	local other_rt, second = fake()
 	other_rt.env.XDG_CACHE_HOME = rt.env.XDG_CACHE_HOME
-	local lock = rt.path(
-		rt.env.XDG_CACHE_HOME,
-		"orc",
-		"rex-layout",
-		vim.fn.sha256(rt.env.REX_SESSION) .. ".lock"
-	)
+	local lock =
+		rt.path(rt.env.XDG_CACHE_HOME, "orc", "rex-layout", codec.sha256(rt.env.REX_SESSION) .. ".lock")
 	rt.mkdir(lock)
 	local old = os.time() - 120
-	assert(vim.uv.fs_utime(lock, old, old))
+	assert(uv.fs_utime(lock, old, old))
 
 	local waiter = coroutine.create(function()
 		return second.start({ "--here" })
 	end)
-	local stat = vim.uv.fs_stat
+	local stat = uv.fs_stat
 	local observed = false
-	Test.replace(vim.uv, "fs_stat", function(path, ...)
+	Test.replace(uv, "fs_stat", function(path, ...)
 		local result, err, code = stat(path, ...)
 		if path == lock and coroutine.running() == waiter and not observed then
 			observed = true
@@ -2857,11 +3451,11 @@ Test.test("workers Rex API and block calls send empty JSON objects on the wire",
 		Test.eq(call.stdin, "{}")
 	end
 	Test.eq(
-		vim.list_slice(calls[1].argv, 2),
+		util.list_slice(calls[1].argv, 2),
 		{ "api", "call", "-s", "s", "session.list_blocks", "-" }
 	)
 	Test.eq(
-		vim.list_slice(calls[3].argv, 2),
+		util.list_slice(calls[3].argv, 2),
 		{ "block", "call", "-s", "s", "-b", "b", "process", "-" }
 	)
 	local arguments = { data = "\r", nested = { "one", "two" } }
@@ -2874,12 +3468,13 @@ end)
 Test.test("workers Rex resolution schema errors and bounded event frames", function()
 	local rt, state = fake()
 	local rex = require("orc.rex")
+	---@type string?
 	local executable = "/fixture/rex"
-	Test.replace(vim.fn, "exepath", function()
+	Test.replace(require("orc.util"), "exepath", function()
 		return executable
 	end, function()
 		Test.eq(rex.resolve(rt), "/fixture/rex")
-		executable = ""
+		executable = nil
 		local old_exists = rt.exists
 		rt.exists = function()
 			return false
@@ -2888,18 +3483,36 @@ Test.test("workers Rex resolution schema errors and bounded event frames", funct
 		rt.exists = old_exists
 	end)
 	local client = rex.new(rt)
+	---@type orc.ProcessResult?
 	local exit
-	client.watch("s", function() end, function(result)
+	local notifications = 0
+	local watch = client.watch("s", function() end, function(result)
 		exit = result
+		notifications = notifications + 1
 	end)
 	state.onEvent(string.rep("x", 1048577))
-	Test.eq(exit.code, 1)
+	Test.eq(assert(exit).code, 1)
 	assert(state.stopped > 0)
+	watch.stop()
+	assert(state.onExit)({
+		code = 1,
+		signal = 0,
+		stdout = "",
+		stderr = "kill denied",
+		stop_error = "kill denied",
+	})
+	Test.eq(notifications, 1)
+	Test.eq(state.stopped, 1)
 	client.watch("s", function() end)
 	state.onEvent(string.rep("x", 1048577))
 	rt.stream = function(_, _, callback)
 		callback(string.rep("x", 1048577))
-		return { stop = function() end }
+		return {
+			stop = function() end,
+			running = function()
+				return false
+			end,
+		}
 	end
 	client.watch("s", function() end)
 	rt.stream = nil
@@ -2917,8 +3530,8 @@ Test.test("workers Rex resolution schema errors and bounded event frames", funct
 	state.exec_result = { code = 127, signal = 0, stdout = "", stderr = "" }
 	Test.raises("command failed", client.identity)
 	state.exec_result = { code = 0, signal = 0, stdout = "{}", stderr = "" }
-	Test.eq(client.call("example"), vim.empty_dict())
-	Test.eq(client.block("s", "b", "example", {}), vim.empty_dict())
+	Test.eq(client.call("example"), codec.empty_object())
+	Test.eq(client.block("s", "b", "example", {}), codec.empty_object())
 end)
 
 Test.test("workers corrupted unreadable and malformed durable metadata fail closed", function()
@@ -2999,8 +3612,8 @@ Test.test("workers hook boot ordering validates block identity and ignores stale
 	local rt, state = fake()
 	state.start()
 	local file, record = state.file(), state.record()
-	local hook_rt = vim.tbl_extend("force", {}, rt, {
-		env = vim.tbl_extend(
+	local hook_rt = util.tbl_extend("force", {}, rt, {
+		env = util.tbl_extend(
 			"force",
 			{},
 			rt.env,
@@ -3653,16 +4266,16 @@ Test.test("workers lock errors name the lock and a stale state lock is reclaimed
 	local busy = state.run("close")
 	assert(busy.result.stderr:find(file .. ".lock if no orc command is running", 1, true))
 	Test.raises(
-		"remove " .. vim.pesc(file) .. "%.state%.lock if no orc command is running",
+		"remove " .. util.pesc(file) .. "%.state%.lock if no orc command is running",
 		function()
 			state.hook("UserPromptSubmit")
 		end
 	)
 	state.locked = false
 	local lock = file .. ".state.lock"
-	assert(vim.uv.fs_mkdir(lock, 448))
+	assert(uv.fs_mkdir(lock, 448))
 	local old = os.time() - 120
-	assert(vim.uv.fs_utime(lock, old, old))
+	assert(uv.fs_utime(lock, old, old))
 	state.hook("UserPromptSubmit")
 	Test.eq(state.record().acknowledged, true)
 	assert(not rt.exists(lock))
@@ -4040,7 +4653,7 @@ for _, mode in ipairs({ "plain", "report" }) do
 			end)
 			local args = { "--timeout", "600000" }
 			if mode == "report" then
-				vim.list_extend(args, { "--until", "report" })
+				util.list_extend(args, { "--until", "report" })
 			end
 			local result = state.run("wait", args).result
 			Test.eq(result.state, "timeout")
@@ -4125,7 +4738,11 @@ local function review_fixture(kind, subdir, extra)
 			end
 			return git_rt.exec(argv, opts)
 		end
-		if argv[1] == "sh" and argv[2] == "-c" and vim.startswith(argv[3], "git cat-file blob ") then
+		if
+			argv[1] == "sh"
+			and argv[2] == "-c"
+			and argv[3]:sub(1, #"git cat-file blob ") == "git cat-file blob "
+		then
 			return git_rt.exec(argv, opts)
 		end
 		return exec(argv, opts)
@@ -4148,7 +4765,7 @@ local function review_fixture(kind, subdir, extra)
 		state.processCwd = path
 		args[#args + 1] = "--allow-subdir"
 	end
-	vim.list_extend(args, extra or {})
+	util.list_extend(args, extra or {})
 	Test.eq(workers.run(rt, args).code, 0)
 	state.hook("UserPromptSubmit")
 	state.hook("Stop")
@@ -4352,7 +4969,7 @@ end)
 Test.test("workers validation options only apply to their command", function()
 	local rt, state = validation_fixture()
 	for _, flags in ipairs({ { "--force" }, { "--no-review" }, { "--review", "review.md" } }) do
-		Test.eq(state.run("close", vim.list_extend({ "--validated" }, flags)).code, 1)
+		Test.eq(state.run("close", util.list_extend({ "--validated" }, flags)).code, 1)
 	end
 	Test.eq(state.run("wait", { "--risk", "risky" }).code, 1)
 	Test.eq(state.run("close", { "--check", "test" }).code, 1)
@@ -4491,7 +5108,7 @@ for _, change in ipairs({ "working copy", "staged content" }) do
 		local exec, changed = rt.exec, false
 		rt.exec = function(argv, opts)
 			local result = exec(argv, opts)
-			if argv[1] == "git" and argv[2] == "diff" and vim.startswith(argv[3], "--output=") then
+			if argv[1] == "git" and argv[2] == "diff" and argv[3]:sub(1, #"--output=") == "--output=" then
 				changed = true
 				rt.write(rt.abspath("tracked.txt"), "new code\n")
 				if change == "staged content" then
@@ -4530,7 +5147,7 @@ Test.test("workers close gate refuses non-comment deltas and unavailable review 
 	local new_file = rt.abspath("new.ts")
 	rt.write(new_file, "// newly untracked\n")
 	refused()
-	assert(vim.uv.fs_unlink(new_file))
+	assert(uv.fs_unlink(new_file))
 	state.failGit = "write-tree"
 	refused()
 	state.failGit = nil
@@ -4618,7 +5235,7 @@ Test.test("workers close refuses missing empty and unreadable saved reviews", fu
 		end
 		for _, force in ipairs({ {}, { "--force" } }) do
 			local args = { "--review", file }
-			vim.list_extend(args, force)
+			util.list_extend(args, force)
 			local refused = state.run("close", args)
 			Test.eq({ refused.code, refused.result.status }, { 1, "not-reviewed" })
 			assert(refused.result.stderr:find(case[2], 1, true))
@@ -4708,7 +5325,7 @@ Test.test(
 		local file = rt.abspath(args[2])
 		rt.write(rt.abspath(old[2]), "Old review\n")
 		assert(state.run("review-begin", old).result.stderr:find("must be a new file", 1, true))
-		assert(vim.uv.fs_symlink("absent.md", rt.abspath(".scratch/link.md")))
+		assert(uv.fs_symlink("absent.md", rt.abspath(".scratch/link.md")))
 		assert(
 			state
 				.run("review-begin", { "--review", ".scratch/link.md" }).result.stderr
@@ -4725,11 +5342,11 @@ Test.test(
 		refuse(old, "no independent review pinned for the current run")
 		Test.eq(state.run("review-begin", args).code, 0)
 		refuse(old, "differs from the pinned path")
-		assert(vim.uv.fs_symlink(rt.abspath(old[2]), file))
+		assert(uv.fs_symlink(rt.abspath(old[2]), file))
 		refuse(args, "review report must be a regular file")
-		assert(vim.uv.fs_unlink(file))
-		assert(vim.uv.fs_rename(rt.abspath(old[2]), file))
-		assert(vim.uv.fs_utime(file, 1, 1))
+		assert(uv.fs_unlink(file))
+		assert(uv.fs_rename(rt.abspath(old[2]), file))
+		assert(uv.fs_utime(file, 1, 1))
 		refuse(args, "review report predates the pin")
 		rt.write(file, "Fresh review\n")
 		rt.write(rt.cwd .. "/tracked.txt", "new implementation\n")
@@ -4774,7 +5391,7 @@ Test.test(
 	"workers review-begin packages uncommitted changes and preserves the close pin",
 	function()
 		local rt, state, git = review_fixture()
-		local report = vim.fs.joinpath(Test.temp(), "review", "findings.md")
+		local report = util.fs.joinpath(Test.temp(), "review", "findings.md")
 		git("checkout", "-q", "-b", "main--task")
 		rt.write(rt.abspath("tracked.txt"), "commit-only content\n")
 		git("commit", "-qam", "task commit")
@@ -4834,7 +5451,7 @@ Test.test("workers review-begin refuses checkout changes during packaging", func
 	local exec = rt.exec
 	rt.exec = function(argv, opts)
 		local response = exec(argv, opts)
-		if argv[1] == "git" and argv[2] == "diff" and vim.tbl_contains(argv, "--no-index") then
+		if argv[1] == "git" and argv[2] == "diff" and util.tbl_contains(argv, "--no-index") then
 			rt.write(source, "changed during packaging\n")
 		end
 		return response
@@ -4901,7 +5518,7 @@ Test.test(
 		local rt, state = review_fixture()
 		rt.write(rt.abspath("tracked.txt"), "working content\n")
 		rt.mkdir(rt.abspath(".scratch"))
-		assert(vim.uv.fs_symlink(rt.cwd, rt.abspath(".scratch/checkout")))
+		assert(uv.fs_symlink(rt.cwd, rt.abspath(".scratch/checkout")))
 		local report = ".scratch/checkout/review.md"
 		local refused = state.run("review-begin", { "--review", report })
 		Test.eq(refused.code, 1)
@@ -5236,8 +5853,8 @@ Test.test("workers accept Rex terminals that set REX_BLOCK without REX_SESSION",
 	Test.eq(ok.code, 0)
 	Test.eq(state.record().acknowledged, true)
 	local function hook_env(env)
-		return vim.tbl_extend("force", {}, rt, {
-			env = vim.tbl_extend(
+		return util.tbl_extend("force", {}, rt, {
+			env = util.tbl_extend(
 				"force",
 				{},
 				rt.env,

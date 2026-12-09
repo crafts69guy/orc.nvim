@@ -1,3 +1,4 @@
+local util = require("orc.util")
 local M = {}
 local marks = { pass = "✓", fail = "✗", warn = "!", info = "·" }
 
@@ -96,19 +97,18 @@ function M.collect(rt)
 		checks[#checks + 1] =
 			{ name = name, status = status, mark = marks[status], detail = detail, fix = fix }
 	end
-	local version = vim.version()
 	add(
-		"neovim",
-		(version.major > 0 or version.minor >= 11) and "pass" or "fail",
-		tostring(version),
-		"install Neovim >=0.11"
+		"luajit",
+		jit and jit.version_num >= 20100 and "pass" or "fail",
+		jit and jit.version or _VERSION,
+		"install LuaJIT 2.1"
 	)
 	local function tool(name, argv, required)
 		local result = rt.exec(argv)
 		add(
 			name,
 			result.code == 0 and "pass" or required and "fail" or "warn",
-			vim.trim((result.code == 0 and result.stdout or result.stderr)):match("[^\n]*"),
+			util.trim((result.code == 0 and result.stdout or result.stderr)):match("[^\n]*"),
 			"install " .. name
 		)
 		return result.code == 0
@@ -124,7 +124,7 @@ function M.collect(rt)
 	local executable = require("orc.rex").resolve(rt)
 	local rex = executable and rt.exec({ executable, "version" })
 	if rex and rex.code == 0 then
-		add("rex", "pass", vim.trim(rex.stdout))
+		add("rex", "pass", util.trim(rex.stdout))
 		if pane_mode then
 			local connected = rt.exec({ executable, "whoami", "--json" })
 			local denied = connected.stderr:match("dial unix [^\n]+: connect: operation not permitted")

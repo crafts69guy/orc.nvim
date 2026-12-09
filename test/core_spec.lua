@@ -1,9 +1,12 @@
 local cli = require("orc.cli")
+local codec = require("orc.codec")
 local generator = require("orc.generator")
 local hooks = require("orc.hooks")
 local lessons = require("orc.lessons")
 local runtime = require("orc.runtime")
 local status = require("orc.status")
+local util = require("orc.util")
+local uv = require("luv")
 local wt = require("orc.worktrees")
 
 local function result(code, stdout, stderr)
@@ -231,7 +234,7 @@ Test.test(
 			{ "--pair", "--panes" },
 			{ "--pair" },
 		}) do
-			Test.eq(cli.run(rt, vim.list_extend({ "claude" }, args)).code, 1)
+			Test.eq(cli.run(rt, util.list_extend({ "claude" }, args)).code, 1)
 		end
 		Test.eq(cli.run(rt, { "codex", "--pair" }).code, 1)
 	end
@@ -282,8 +285,8 @@ Test.test(
 			Test.eq(cli.run(rt, { kind, "--level=default" }).code, 0)
 			Test.eq(rt.launched[2].options.env.ORC_LEVEL, "default")
 			if kind == "codex" then
-				assert(not vim.tbl_contains(rt.launched[1].argv, "--model"))
-				assert(not vim.tbl_contains(rt.launched[1].argv, "--agents"))
+				assert(not util.tbl_contains(rt.launched[1].argv, "--model"))
+				assert(not util.tbl_contains(rt.launched[1].argv, "--agents"))
 			end
 			local invalid = cli.run(rt, { kind, "--level=bad" })
 			Test.eq(invalid.code, 1)
@@ -310,8 +313,8 @@ Test.test(
 				{ env = { REX_BLOCK = "" }, args = {}, panes = false },
 			}) do
 				local rt = fake()
-				rt.env = vim.tbl_extend("force", { REX_SESSION = "s", REX_BLOCK = "b" }, case.env)
-				Test.eq(cli.run(rt, vim.list_extend({ kind }, case.args)).code, 0)
+				rt.env = util.tbl_extend("force", { REX_SESSION = "s", REX_BLOCK = "b" }, case.env)
+				Test.eq(cli.run(rt, util.list_extend({ kind }, case.args)).code, 0)
 				Test.eq(rt.launched[1].options.env.ORC_PANES, case.panes and "1" or false)
 			end
 			local rt = fake()
@@ -320,7 +323,7 @@ Test.test(
 				{ "--no-panes=true" },
 				{ "--no-panes", "--no-panes" },
 			}) do
-				Test.eq(cli.run(rt, vim.list_extend({ kind }, args)).code, 1)
+				Test.eq(cli.run(rt, util.list_extend({ kind }, args)).code, 1)
 			end
 		end
 		local completion = require("orc.completion").fish()
@@ -380,7 +383,7 @@ Test.test(
 Test.test("core hooks context warns from durable worker records without calling Rex", function()
 	local rt = fake()
 	rt.env.REX_BLOCK = "block:main"
-	local name = vim.fn.sha256("/repo\0T1") .. ".json"
+	local name = codec.sha256("/repo\0T1") .. ".json"
 	local file = rt.path("/repo", ".orc", "workers", name)
 	local record = {
 		runId = "current",
@@ -403,7 +406,7 @@ Test.test("core hooks context warns from durable worker records without calling 
 		Test.eq(warns ~= nil, state == "working" or state == "error")
 	end
 	local rex = require("orc.rex").resolve(rt)
-	Test.eq(#vim.tbl_filter(function(command)
+	Test.eq(#util.tbl_filter(function(command)
 		return command.argv[1] == rex
 	end, rt.commands), 0)
 end)
@@ -446,7 +449,7 @@ Test.test(
 		Test.eq(cli.run(rt, { "codex", "--yolo", "--sandbox", "workspace-write", "prompt" }).code, 0)
 		local joined = table.concat(rt.launched[1].argv, " ")
 		assert(joined:find("developer_instructions=", 1, true))
-		assert(joined:find(vim.fn.sha256("Fixture rules"), 1, true))
+		assert(joined:find(codec.sha256("Fixture rules"), 1, true))
 		assert(joined:find("/plugin/rules/delegated-workflow.md", 1, true))
 		assert(not joined:find("Detailed workflow fixture", 1, true))
 		assert(joined:find('agents.implementer.description="role"', 1, true))
@@ -464,7 +467,7 @@ Test.test("core context resolves rule and guide paths from the invoking root", f
 	local install = runtime.new()
 	local rules = assert(install.read(install.path(install.root, "rules/orchestrator.md")))
 	local guide = assert(install.read(install.path(install.root, "rules/delegated-workflow.md")))
-	local version = vim.trim(cli.run(rt, { "--version" }).out)
+	local version = util.trim(cli.run(rt, { "--version" }).out)
 	rt.env.ORC = "1"
 	local read, reads = rt.read, {}
 	rt.read = function(path)
@@ -478,7 +481,7 @@ Test.test("core context resolves rule and guide paths from the invoking root", f
 		local guide_path = rt.path(root, "rules/delegated-workflow.md")
 		local content = rules .. "\n" .. root
 		rt.files[path], rt.files[guide_path] = content, guide
-		local hash = vim.fn.sha256(content)
+		local hash = codec.sha256(content)
 		fingerprints[#fingerprints + 1] = hash
 		local expected = { path = path, version = version, sha256 = hash }
 		for _, scope in ipairs({ "user", "project", "all" }) do
@@ -1365,7 +1368,7 @@ Test.test("core doctor reports optional integrations and required failures in sc
 	rt.files["/plugin/hooks/hooks.json"] = "{}"
 	Test.eq(doctor.run(rt, { "--json" }).code, 0)
 	Test.eq(rt.decode(doctor.run(rt, { "--json" }).out).schemaVersion, 1)
-	assert(doctor.run(rt, {}).out:find("neovim", 1, true))
+	assert(doctor.run(rt, {}).out:find("luajit", 1, true))
 	route(rt, {
 		["git --version"] = result(127, "", "missing git"),
 		["claude --version"] = result(127),
@@ -1431,7 +1434,7 @@ Test.test(
 	"core doctor appends trusted Codex checks without writing config or changing schema",
 	function()
 		local rt = trusted_doctor()
-		local files, env = vim.deepcopy(rt.files), vim.deepcopy(rt.env)
+		local files, env = util.deepcopy(rt.files), util.deepcopy(rt.env)
 		for _, name in ipairs({ "write", "append", "mkdir", "rmdir", "remove" }) do
 			rt[name] = function()
 				error("doctor must be read-only")
@@ -1445,14 +1448,14 @@ Test.test(
 			local response = cli.run(rt, { "doctor", "--json" })
 			Test.eq(response.code, 0)
 			local document = rt.decode(response.out)
-			Test.eq(vim.tbl_count(document), 2)
+			Test.eq(util.tbl_count(document), 2)
 			Test.eq(document.schemaVersion, 1)
 			local names = {}
 			for _, check in ipairs(document.checks) do
 				names[#names + 1] = check.name
 			end
 			Test.eq(names, {
-				"neovim",
+				"luajit",
 				"git",
 				"wt",
 				"claude",
@@ -1719,7 +1722,7 @@ Test.test("core update refreshes every Claude scope that has orc installed", fun
 end)
 
 Test.test("core Git root helpers distinguish linked worktrees from the main checkout", function()
-	local dir = assert(vim.uv.fs_realpath(Test.temp()))
+	local dir = assert(uv.fs_realpath(Test.temp()))
 	local rt = runtime.new({ cwd = dir })
 	for _, command in ipairs({
 		{ "git", "init", "-b", "main" },
@@ -1740,7 +1743,7 @@ Test.test("core Git root helpers distinguish linked worktrees from the main chec
 end)
 
 Test.test("core apply stages non-ASCII paths and fix-round deltas with real Git", function()
-	local dir = assert(vim.uv.fs_realpath(Test.temp()))
+	local dir = assert(uv.fs_realpath(Test.temp()))
 	local task = dir .. "/.worktrees/T1"
 	local rt = runtime.new({ cwd = dir })
 	local function run(cwd, ...)
@@ -2101,7 +2104,7 @@ Test.test("core doctor probes connected Rex and Inkdrop without exposing credent
 	Test.replace(
 		package.loaded,
 		"orc.rex",
-		vim.tbl_extend("force", rex, {
+		util.tbl_extend("force", rex, {
 			resolve = function()
 				return "rex"
 			end,
@@ -2322,26 +2325,20 @@ Test.test(
 	end
 )
 
-Test.test(
-	"core doctor enforces minimum Neovim version and accepts future major releases",
-	function()
-		local rt = fake()
-		local doctor = require("orc.doctor")
-		for _, case in ipairs({
-			{ major = 0, minor = 10, status = "fail" },
-			{ major = 1, minor = 0, status = "pass" },
-		}) do
-			Test.replace(vim, "version", function()
-				return setmetatable({ major = case.major, minor = case.minor }, {
-					__tostring = function()
-						return case.major .. "." .. case.minor
-					end,
-				})
-			end)
-			Test.eq(doctor.collect(rt).checks[1].status, case.status)
-		end
+Test.test("core doctor enforces LuaJIT 2.1 and accepts later versions", function()
+	local rt = fake()
+	local doctor = require("orc.doctor")
+	for _, case in ipairs({
+		{ version_num = 20099, version = "LuaJIT 2.0.99", status = "fail" },
+		{ version_num = 20100, version = "LuaJIT 2.1.0", status = "pass" },
+		{ version_num = 30000, version = "LuaJIT 3.0.0", status = "pass" },
+	}) do
+		Test.replace(jit, "version_num", case.version_num)
+		Test.replace(jit, "version", case.version)
+		local check = doctor.collect(rt).checks[1]
+		Test.eq({ check.name, check.status, check.detail }, { "luajit", case.status, case.version })
 	end
-)
+end)
 
 Test.test("core entrypoints handle absent output and reject extra generator arguments", function()
 	local root = runtime.new().root
@@ -2437,7 +2434,7 @@ Test.test(
 	"core doctor resolves bundled Rex off PATH for both version and session probes",
 	function()
 		local bundled = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
-		local rt, exepath = fake(), vim.fn.exepath
+		local rt, exepath = fake(), util.exepath
 		rt.env.ORC_PANES = "1"
 		rt.files[bundled] = "exists"
 		local previous, probes = rt.exec, {}
@@ -2449,8 +2446,10 @@ Test.test(
 			end
 			return previous(argv, options)
 		end
-		Test.replace(vim.fn, "exepath", function(name)
-			return name == "rex" and "" or exepath(name)
+		Test.replace(util, "exepath", function(name, cwd, path)
+			if name ~= "rex" then
+				return exepath(name, cwd, path)
+			end
 		end)
 		local ok, err = xpcall(function()
 			local document = require("orc.doctor").collect(rt)
@@ -2471,9 +2470,7 @@ Test.test(
 	function()
 		local rt = fake()
 		local tail = ".app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
-		Test.replace(vim.fn, "exepath", function()
-			return ""
-		end)
+		Test.replace(util, "exepath", function() end)
 		local ok, err = xpcall(function()
 			Test.eq(require("orc.rex").resolve(rt), "rex")
 			rt.files["/Applications/Rex Beta" .. tail] = "exists"
@@ -2491,7 +2488,7 @@ Test.test("core Rex uses REX_BIN_DIR ahead of PATH and the embedded CLI", functi
 	rt.env.REX_BIN_DIR = "/installed/Rex Server.app/Contents/MacOS"
 	local installed = rt.env.REX_BIN_DIR .. "/rex"
 	rt.files[installed], rt.files[bundled] = "exists", "exists"
-	Test.replace(vim.fn, "exepath", function()
+	Test.replace(util, "exepath", function()
 		return "/other/bin/rex"
 	end)
 	Test.eq(require("orc.rex").resolve(rt), installed)
@@ -2504,9 +2501,9 @@ Test.test("core Rex skips a PATH symlink to the macOS GUI", function()
 	local gui = fs.path(Test.temp(), "Rex Beta.app", "Contents", "MacOS", "Rex")
 	local shim = fs.path(Test.temp(), "rex")
 	fs.write(gui, "")
-	assert(vim.uv.fs_symlink(gui, shim))
+	assert(uv.fs_symlink(gui, shim))
 	local candidate = shim
-	Test.replace(vim.fn, "exepath", function()
+	Test.replace(util, "exepath", function()
 		return candidate
 	end)
 	local rex = require("orc.rex")
@@ -2517,7 +2514,7 @@ Test.test("core Rex skips a PATH symlink to the macOS GUI", function()
 	Test.raises("Rex CLI", function()
 		rex.new(rt)
 	end)
-	candidate = fs.path(vim.fs.dirname(gui), "rex")
+	candidate = fs.path(util.fs.dirname(gui), "rex")
 	Test.eq(rex.resolve(rt), nil)
 	Test.eq(#rt.commands, 0)
 end)
@@ -2525,7 +2522,7 @@ end)
 Test.test("core doctor reports Rex socket denial after finding the CLI", function()
 	local rt = fake()
 	rt.env.ORC_PANES = "1"
-	Test.replace(vim.fn, "exepath", function()
+	Test.replace(util, "exepath", function()
 		return "/bin/rex"
 	end)
 	local denied = "dial unix /run/rex/server.sock: connect: operation not permitted"
@@ -2575,9 +2572,9 @@ Test.test(
 				)
 			end,
 		})
-		local exepath = vim.fn.exepath
-		Test.replace(vim.fn, "exepath", function(name)
-			return name == "rex" and "rex" or exepath(name)
+		local exepath = util.exepath
+		Test.replace(util, "exepath", function(name, cwd, path)
+			return name == "rex" and "rex" or exepath(name, cwd, path)
 		end)
 		local ok, err = xpcall(function()
 			Test.eq(cli.run(rt, { "claude", "--pair", "prompt" }).code, 0)

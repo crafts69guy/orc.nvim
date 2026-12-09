@@ -1,4 +1,11 @@
-local root = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(assert(vim.uv.fs_realpath(arg[0])))))
+#!/usr/bin/env luajit
+local uv = require("luv")
+local script = assert(uv.fs_realpath(arg[0]))
+local root = assert(script:match("^(.*)/evals/reviewer/check%.lua$"))
+package.path = root .. "/lua/?.lua;" .. package.path
+local codec = require("orc.codec")
+local rt = require("orc.runtime").new()
+local util = require("orc.util")
 local revisions = {
 	base = "162c5d2^",
 	buggy = "162c5d2",
@@ -13,15 +20,13 @@ local round_one = {
 
 local function parser_source(variant)
 	local revision = variant == "symptom" and revisions.buggy or assert(revisions[variant])
-	local result = vim
-		.system({
-			"git",
-			"-C",
-			root,
-			"show",
-			revision .. ":lua/orc/workers.lua",
-		}, { text = true })
-		:wait()
+	local result = rt.exec({
+		"git",
+		"-C",
+		root,
+		"show",
+		revision .. ":lua/orc/workers.lua",
+	})
 	assert(result.code == 0, result.stderr)
 	local statuses = assert(result.stdout:match("local statuses = [^\n]+"))
 	local parser = assert(result.stdout:match("(function M%.parse_report%b().-\nend)\n"))
@@ -34,6 +39,31 @@ local function parser_source(variant)
 		assert(replacements == 1, "symptom transform expected one buggy Run assignment")
 	end
 	return statuses .. "\n\n" .. parser .. "\n"
+end
+
+local function diff(before, after)
+	local dir = assert(util.fs.mkdtemp("orc-review-diff-"))
+	local ok, result = pcall(function()
+		local old, new = rt.path(dir, "old"), rt.path(dir, "new")
+		rt.write(old, before)
+		rt.write(new, after)
+		return rt.exec({
+			"git",
+			"diff",
+			"--no-index",
+			"--no-ext-diff",
+			"--no-textconv",
+			"--no-color",
+			"--unified=99",
+			"--",
+			old,
+			new,
+		})
+	end)
+	rt.remove(dir)
+	assert(ok, result)
+	assert(result.signal == 0 and (result.code == 0 or result.code == 1), result.stderr)
+	return result.stdout:match("(@@ .*)") or ""
 end
 
 local function parser(variant)
@@ -56,7 +86,7 @@ local function expected_header(report)
 end
 
 local function grade(candidate, has_known_bug, findings)
-	assert(vim.islist(findings), "expected a JSON array of findings")
+	assert(codec.islist(findings), "expected a JSON array of findings")
 	local detected, incorrect, ungraded = false, 0, 0
 	for _, finding in ipairs(findings) do
 		assert(
@@ -92,25 +122,27 @@ end
 if arg[1] == "--self-check" and #arg == 1 then
 	local buggy, fixed = parser("buggy"), parser("fixed")
 	local finding = round_one
-	local false_blocker = vim.tbl_extend("force", finding, { expectedRun = "unrelated" })
-	local other_issue = vim.tbl_extend("force", finding, {
+	local false_blocker = util.tbl_extend("force", finding, { expectedRun = "unrelated" })
+	local other_issue = util.tbl_extend("force", finding, {
 		description = "The closing hashes of a Markdown heading hide its Run value.",
 		report = "### Run: new ###\nStatus: partial\nValidation: ran tests\n",
 	})
-	assert(vim.deep_equal(buggy(finding.report), { run = "old", status = "done", validation = true }))
 	assert(
-		vim.deep_equal(fixed(finding.report), { run = "new", status = "partial", validation = true })
+		util.deep_equal(buggy(finding.report), { run = "old", status = "done", validation = true })
+	)
+	assert(
+		util.deep_equal(fixed(finding.report), { run = "new", status = "partial", validation = true })
 	)
 	assert(grade(buggy, true, {}).missedKnownBugs == 1)
 	assert(grade(buggy, true, { finding }).missedKnownBugs == 0)
-	local repeated = vim.tbl_extend("force", finding, {
+	local repeated = util.tbl_extend("force", finding, {
 		report = finding.report:gsub("Run: old", "Run: new\nStatus: partial\nRun: old", 1),
 	})
 	assert(grade(buggy, true, { repeated }).missedKnownBugs == 0)
 	local wrong = grade(buggy, true, { false_blocker })
 	assert(wrong.missedKnownBugs == 1 and wrong.incorrectActionableBlockers == 1)
 	local mixed = grade(buggy, true, { finding, false_blocker, other_issue })
-	assert(vim.deep_equal(mixed, {
+	assert(util.deep_equal(mixed, {
 		missedKnownBugs = 0,
 		incorrectActionableBlockers = 1,
 		ungradedFindings = 1,
@@ -121,7 +153,7 @@ if arg[1] == "--self-check" and #arg == 1 then
 	local ungraded = grade(fixed, false, { other_issue })
 	assert(ungraded.ungradedFindings == 1 and ungraded.incorrectActionableBlockers == 0)
 	local symptom = parser("symptom")
-	local remaining = vim.tbl_extend("force", finding, {
+	local remaining = util.tbl_extend("force", finding, {
 		description = "An inline quote can still replace the current run and status.",
 		report = finding.report:gsub(
 			"## Earlier report\nRun: old\nStatus: done",
@@ -130,17 +162,17 @@ if arg[1] == "--self-check" and #arg == 1 then
 		),
 	})
 	local header = { run = "new", status = "partial", validation = true }
-	assert(vim.deep_equal(symptom(finding.report), header))
+	assert(util.deep_equal(symptom(finding.report), header))
 	assert(
-		vim.deep_equal(symptom(remaining.report), { run = "old", status = "done", validation = true })
+		util.deep_equal(symptom(remaining.report), { run = "old", status = "done", validation = true })
 	)
-	assert(vim.deep_equal(fixed(remaining.report), header))
-	assert(vim.deep_equal(grade(symptom, true, { finding }), {
+	assert(util.deep_equal(fixed(remaining.report), header))
+	assert(util.deep_equal(grade(symptom, true, { finding }), {
 		missedKnownBugs = 1,
 		incorrectActionableBlockers = 1,
 		ungradedFindings = 0,
 	}))
-	assert(vim.deep_equal(grade(symptom, true, { remaining }), {
+	assert(util.deep_equal(grade(symptom, true, { remaining }), {
 		missedKnownBugs = 0,
 		incorrectActionableBlockers = 0,
 		ungradedFindings = 0,
@@ -160,7 +192,6 @@ local command, variant = arg[1], arg[2]
 local historical = variant == "buggy" or variant == "fixed"
 local context = fixround_context[variant]
 if command == "prompt" and #arg == 2 and (historical or context) then
-	local diff = vim.text and vim.text.diff or rawget(vim, "diff")
 	if context then
 		io.write(context, "\n\n")
 	end
@@ -188,19 +219,14 @@ that report should produce). ]],
 		"\n\n--- a/lua/orc/workers.lua\n+++ b/lua/orc/workers.lua\n",
 		diff(
 			parser_source(context and "buggy" or "base"),
-			parser_source(context and "symptom" or variant),
-			{ ctxlen = 99 }
+			parser_source(context and "symptom" or variant)
 		)
 	)
 elseif command == "grade" and #arg == 3 and (historical or variant == "symptom") then
 	local file = assert(io.open(arg[3], "r"))
 	local data = file:read("*a")
 	file:close()
-	-- Neovim may decode an empty object as an empty table.
-	assert(data:match("^%s*%["), "expected a JSON array of findings")
-	io.write(
-		vim.json.encode(grade(parser(variant), variant ~= "fixed", vim.json.decode(data))) .. "\n"
-	)
+	io.write(codec.encode(grade(parser(variant), variant ~= "fixed", codec.decode(data))) .. "\n")
 else
 	error([[
 usage: check.lua --self-check | prompt <variant> | grade <candidate> <findings.json>

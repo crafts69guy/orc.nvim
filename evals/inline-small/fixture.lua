@@ -1,7 +1,8 @@
-#!/usr/bin/env -S nvim -l
+#!/usr/bin/env luajit
+local uv = require("luv")
 local M = {}
-local source = assert(vim.uv.fs_realpath(debug.getinfo(1, "S").source:sub(2)))
-local root = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(source)))
+local source = assert(uv.fs_realpath(debug.getinfo(1, "S").source:sub(2)))
+local root = assert(source:match("^(.*)/evals/[^/]+/fixture%.lua$"))
 
 ---Prepare this case's disposable repository; never execute models.
 ---@param target? string
@@ -11,7 +12,7 @@ function M.run(target)
 	local rt = require("orc.runtime").new({ root = root })
 	return require("orc.eval").scaffold(rt, "inline-small", target or rt.cwd)
 end
-if arg and arg[0] and vim.uv.fs_realpath(arg[0]) == source then
+if arg and arg[0] and uv.fs_realpath(arg[0]) == source then
 	M.run()
 end
 return M

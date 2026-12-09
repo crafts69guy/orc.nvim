@@ -1,3 +1,4 @@
+local support = require("test.support.harness")
 return function(api, t)
 	for _, case in ipairs({
 		{ "", {} },
@@ -18,7 +19,7 @@ return function(api, t)
 		{ '"a",\n', { { "a", "" } } },
 		{ '"a"\r\nb,c', { { "a" }, { "b", "c" } } },
 	}) do
-		t.test("csv " .. vim.inspect(case[1]), function()
+		t.test("csv " .. support.describe(case[1]), function()
 			t.eq(api.parse(case[1]), case[2])
 		end)
 	end

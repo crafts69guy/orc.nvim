@@ -1,5 +1,7 @@
 local review_delta = require("orc.review_delta")
 local runtime = require("orc.runtime")
+local util = require("orc.util")
+local uv = require("luv")
 
 local function modification(path, patch)
 	return "diff --git a/"
@@ -164,7 +166,7 @@ Test.test(
 		rt.write(added, "// untracked\n")
 		local reviewed = assert(review_delta.snapshot(rt, path))
 		Test.eq({ review_delta.compare(rt, path, reviewed) }, { true })
-		vim.uv.fs_unlink(added)
+		uv.fs_unlink(added)
 		Test.eq(review_delta.compare(rt, path, reviewed), false)
 		rt.write(added, "// untracked\n")
 		rt.write(source, "const value = 3\n")
@@ -191,9 +193,9 @@ Test.test(
 		Test.eq(rt.read(real_index), staged)
 		assert(next(indexes))
 		for index in pairs(indexes) do
-			Test.eq(vim.uv.fs_stat(vim.fs.dirname(index)), nil)
+			Test.eq(uv.fs_stat(util.fs.dirname(index)), nil)
 		end
-		assert(vim.uv.fs_unlink(real_index))
+		assert(uv.fs_unlink(real_index))
 		Test.eq(review_delta.snapshot(rt, path), nil)
 	end
 )
@@ -216,13 +218,13 @@ Test.test("review delta refuses working edits to a force-added ignored file", fu
 	local generated = rt.abspath("generated.ts")
 	rt.write(generated, "export const generated = 1\n")
 	local mtime = 1600000000
-	assert(vim.uv.fs_utime(generated, mtime, mtime))
+	assert(uv.fs_utime(generated, mtime, mtime))
 	git("add", "-f", "--", "generated.ts")
-	assert(vim.uv.fs_utime(rt.abspath(".git/index"), mtime, mtime))
+	assert(uv.fs_utime(rt.abspath(".git/index"), mtime, mtime))
 
 	local reviewed = assert(review_delta.snapshot(rt, path))
 	rt.write(generated, "export const generated = 2\n")
-	assert(vim.uv.fs_utime(generated, mtime, mtime))
+	assert(uv.fs_utime(generated, mtime, mtime))
 	rt.write(source, "export const value = 1\n")
 	Test.eq(review_delta.compare(rt, path, reviewed), false)
 end)

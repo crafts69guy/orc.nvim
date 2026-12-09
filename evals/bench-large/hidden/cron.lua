@@ -1,6 +1,8 @@
+local codec = require("orc.codec")
+local util = require("orc.util")
 return function(api, t)
 	local function utc(text)
-		return vim.fn.strptime("%Y-%m-%dT%H:%M:%S%z", text .. "+0000") * 1000
+		return assert(util.timestamp(text .. "Z")) * 1000
 	end
 	t.test("cron fields steps names and weekday aliases", function()
 		local parsed = api.parse("0,15-45/15 1-5/2 1,13 JAN,dec 5-7")
@@ -101,6 +103,6 @@ return function(api, t)
 		end)
 	end
 	t.test("cron impossible dates stop within eight years", function()
-		t.eq(api.next("0 0 30 2 *", utc("2026-01-01T00:00:00")), vim.NIL)
+		t.eq(api.next("0 0 30 2 *", utc("2026-01-01T00:00:00")), codec.null)
 	end)
 end

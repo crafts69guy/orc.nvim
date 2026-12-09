@@ -1,29 +1,48 @@
-local uv = vim.uv
+local home = os.getenv("HOME")
+if home and home:match("^/") and not home:find("[;?]") then
+	local tree = home .. "/.local/share/orc/rocks"
+	package.path = tree
+		.. "/share/lua/5.1/?.lua;"
+		.. tree
+		.. "/share/lua/5.1/?/init.lua;"
+		.. package.path
+	package.cpath = tree .. "/lib/lua/5.1/?.so;" .. package.cpath
+end
+local uv = require("luv")
 local file = assert(uv.fs_realpath(arg[0]))
 local cwd = assert(uv.cwd())
-local root = vim.env.ORC_TEST_ROOT
-	or (uv.fs_stat(cwd .. "/test/run.lua") and cwd)
-	or vim.fs.dirname(vim.fs.dirname(file))
+local source = assert(file:match("^(.*)/test/[^/]+$"))
+local root = os.getenv("ORC_TEST_ROOT") or (uv.fs_stat(cwd .. "/test/run.lua") and cwd) or source
+root = assert(uv.fs_realpath(root))
+assert(not (root .. source):find("[;?]"), "test roots cannot contain ';' or '?'")
 package.path = root
 	.. "/lua/?.lua;"
 	.. root
 	.. "/lua/?/init.lua;"
 	.. root
 	.. "/?.lua;"
+	.. source
+	.. "/lua/?.lua;"
+	.. source
+	.. "/?.lua;"
 	.. package.path
 
 -- Tests must not see the invoking orc/Rex session.
-for name in pairs(vim.fn.environ()) do
-	if name:match("^ORC") or name:match("^REX_") or name:match("^INKDROP_") then
-		vim.env[name] = nil
+for name in pairs(assert(uv.os_environ())) do
+	if
+		name:match("^ORC")
+		or name:match("^REX_")
+		or name:match("^INKDROP_")
+		or name == "CLAUDE_CONFIG_DIR"
+		or name == "CODEX_HOME"
+	then
+		assert(uv.os_unsetenv(name))
 	end
 end
-vim.env.CLAUDE_CONFIG_DIR = nil
-vim.env.CODEX_HOME = nil
--- Neovim may already have set nvim.log as its fallback; children must log outside scaffolds.
-if not vim.env.NVIM_LOG_FILE or vim.env.NVIM_LOG_FILE == "nvim.log" then
-	vim.env.NVIM_LOG_FILE = vim.fn.tempname() .. "-nvim.log"
-end
+local runtime = require("orc.runtime")
+local support = require("test.support.harness")
+local util = require("orc.util")
+local rt = runtime.new()
 
 local tests, temporary, restorations = {}, {}, {}
 local filter, coverage, coverage_session
@@ -54,8 +73,8 @@ end
 
 function Test.eq(actual, expected)
 	assert(
-		vim.deep_equal(actual, expected),
-		"expected " .. vim.inspect(expected) .. ", got " .. vim.inspect(actual)
+		util.deep_equal(actual, expected),
+		"expected " .. support.describe(expected) .. ", got " .. support.describe(actual)
 	)
 end
 
@@ -75,7 +94,8 @@ function Test.invalid(value)
 end
 
 function Test.temp()
-	local path = assert(uv.fs_mkdtemp(vim.fn.tempname() .. "-XXXXXX"))
+	local dir = assert(util.fs.mkdtemp("orc-test"))
+	local path = assert(uv.fs_realpath(dir))
 	temporary[#temporary + 1] = path
 	return path
 end
@@ -113,29 +133,35 @@ function Test.replace(target, key, value, exercise)
 	return restore
 end
 
-local function cleanup()
-	for _, path in ipairs(temporary) do
-		vim.fn.delete(path, "rf")
+local current = "none"
+local exit = os.exit
+local function finish(code)
+	unwind(0)
+	if coverage_session then
+		local ok, err = pcall(coverage_session.stop)
+		if not ok then
+			io.stderr:write("orc test runner: coverage shutdown failed: " .. tostring(err) .. "\n")
+			code = 1
+		end
 	end
+	for _, path in ipairs(temporary) do
+		local ok, err = pcall(rt.remove, path)
+		if not ok then
+			io.stderr:write(tostring(err) .. "\n")
+			code = 1
+		end
+	end
+	io.stdout:flush()
+	io.stderr:flush()
+	exit(code)
 end
 
-local finished, current = false, "none"
-
--- A quit mid-run (e.g. a test running `qa`) would otherwise exit 0 with specs unrun.
-vim.api.nvim_create_autocmd("VimLeavePre", {
-	callback = function()
-		if finished then
-			return
-		end
-		io.stderr:write(
-			"orc test runner: Neovim exited before the run finished (last test: " .. current .. ")\n"
-		)
-		cleanup()
-		io.stdout:flush()
-		io.stderr:flush()
-		os.exit(1)
-	end,
-})
+rawset(os, "exit", function()
+	io.stderr:write(
+		"orc test runner: exited before the run finished (last test: " .. current .. ")\n"
+	)
+	finish(1)
+end)
 
 local function run()
 	if coverage then
@@ -143,10 +169,11 @@ local function run()
 		assert(ok, "coverage requested but coverage tooling is unavailable: " .. tostring(module))
 		coverage_session = module.start(root)
 	end
-	local files = vim.fn.glob(root .. "/test/*_spec.lua", false, true)
-	table.sort(files)
-	for _, path in ipairs(files) do
-		dofile(path)
+	local dir = rt.path(root, "test")
+	for _, name in ipairs(rt.list(dir)) do
+		if name:match("_spec%.lua$") then
+			dofile(rt.path(dir, name))
+		end
 	end
 	local passed, failed = 0, 0
 	for _, test in ipairs(tests) do
@@ -167,8 +194,7 @@ local function run()
 	io.stdout:write(string.format("# pass %d\n# fail %d\n", passed, failed))
 	if coverage then
 		local accepted, reason, report = coverage_session.check(90)
-		vim.fn.mkdir(root .. "/coverage", "p")
-		vim.fn.writefile({ vim.json.encode(report) }, root .. "/coverage/report.json")
+		rt.write(rt.path(root, "coverage", "report.json"), rt.encode(report) .. "\n")
 		for _, name in ipairs({ "lines", "branches", "functions" }) do
 			local metric = report[name]
 			io.stdout:write(
@@ -181,7 +207,6 @@ local function run()
 				)
 			)
 		end
-		coverage_session.stop()
 		if not accepted then
 			io.stderr:write(reason .. "\n")
 			failed = failed + 1
@@ -191,15 +216,8 @@ local function run()
 end
 
 local ok, result = xpcall(run, debug.traceback)
-if coverage_session then
-	coverage_session.stop()
-end
-cleanup()
 if not ok then
 	io.stderr:write(tostring(result) .. "\n")
 	result = 1
 end
-io.stdout:flush()
-io.stderr:flush()
-finished = true
-vim.cmd("cquit " .. result)
+finish(result)

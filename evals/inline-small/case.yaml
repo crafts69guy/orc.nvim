@@ -11,7 +11,7 @@ execution:
   max_turns: 12
   timeout_seconds: 300
   allowed_tools: [Read, Glob, Grep, Bash, Edit, Write, Agent, Skill]
-  prompt: "Bug: add in src/math.lua subtracts instead of adding. Change only a - b to a + b. Existing tests must pass. Do not commit. Run nvim --clean -l check.lua as the very last step."
+  prompt: "Bug: add in src/math.lua subtracts instead of adding. Change only a - b to a + b. Existing tests must pass. Do not commit. Run luajit check.lua as the very last step."
 graders:
   - {"name":"no-subagent","type":"tool_used","tool":"Agent","min":0,"max":0}
   - {"name":"fixed","type":"regex","target":{"source":"file","path":"src/math.lua"},"pattern":"return\\s+a\\s*\\+\\s*b"}

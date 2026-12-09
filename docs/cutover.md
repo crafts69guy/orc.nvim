@@ -27,3 +27,14 @@ point an active configuration at a remote that has not been created.
 
 Approved lessons and user documents are not rewritten during cutover. Old live
 workers are not adopted automatically; finish or close those sessions explicitly.
+
+Exec workers with a recorded Rex child keep their existing process identity
+across the launcher change. For a new Exec worker, `orc` confirms the Rex child
+PID against readiness published by the runner for that run and block. If Rex
+omits the create reply before readiness is available, retry the same `orc pane start`
+within about 60 seconds of the runner starting. For an unconfirmed launch from
+before the handshake, or after the runner stops waiting, use
+`orc pane close <task> --path <worktree> --force` to mark the Orc record closed
+and release the checkout. Close any remaining Rex pane manually. A live runner
+continues after a force close, and Orc ignores its later metadata for that
+closed record.

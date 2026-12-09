@@ -1,3 +1,6 @@
+local codec = require("orc.codec")
+local util = require("orc.util")
+local uv = require("luv")
 local M = {}
 local cases = {
 	["inline-small"] = {},
@@ -40,10 +43,14 @@ local function clone(rt, source, target)
 	end
 end
 local function executable(path)
-	assert(vim.uv.fs_chmod(path, 493))
+	assert(uv.fs_chmod(path, 493))
 end
 local function shell_quote(text)
 	return "'" .. text:gsub("'", "'\\''") .. "'"
+end
+
+local function lua_paths(path)
+	return ("package.path = %q; package.cpath = %q"):format(path, package.cpath)
 end
 
 ---Build an isolated plugin copy and generated launch-only Bash adapters.
@@ -87,15 +94,15 @@ function M.build(rt)
 	end
 	rt.write(hooks_path, rt.encode(hooks) .. "\n")
 	executable(rt.path(target, "bin", "orc"))
-	local nvim = vim.fn.exepath("nvim")
-	assert(nvim ~= "", "eval: Neovim executable is missing")
+	local interpreter = shell_quote(assert(uv.exepath()))
+	local bootstrap = shell_quote(lua_paths(package.path))
 	for name in pairs(cases) do
 		local dir = rt.path(target, "evals", name)
 		local fixture = rt.path(dir, "fixture.lua")
 		executable(fixture)
 		rt.write(
 			rt.path(dir, "scaffold-launcher"),
-			"exec " .. shell_quote(nvim) .. " --clean -l " .. shell_quote(fixture) .. ' "$@"\n'
+			"exec " .. interpreter .. " -E -e " .. bootstrap .. " " .. shell_quote(fixture) .. ' "$@"\n'
 		)
 		local yaml_path = rt.path(dir, "case.yaml")
 		local yaml = assert(rt.read(yaml_path))
@@ -127,19 +134,18 @@ local function support(rt, name)
 end
 
 local function scaffold_git(rt)
-	local git = vim.fn.exepath("git")
-	assert(git ~= "", "eval: Git executable is missing")
-	if vim.uv.os_uname().sysname ~= "Darwin" or vim.uv.fs_realpath(git) ~= "/usr/bin/git" then
+	local git = assert(util.exepath("git", rt.cwd, rt.env.PATH), "eval: Git executable is missing")
+	if uv.os_uname().sysname ~= "Darwin" or uv.fs_realpath(git) ~= "/usr/bin/git" then
 		return git
 	end
 	for _, path in ipairs({ "/opt/homebrew/bin/git", "/usr/local/bin/git" }) do
-		if vim.fn.executable(path) == 1 and vim.uv.fs_realpath(path) ~= "/usr/bin/git" then
+		if util.exepath(path, rt.cwd) and uv.fs_realpath(path) ~= "/usr/bin/git" then
 			return path
 		end
 	end
-	local direct = vim.trim(checked(rt, { "/usr/bin/xcrun", "--find", "git" }))
+	local direct = util.trim(checked(rt, { "/usr/bin/xcrun", "--find", "git" }))
 	assert(
-		vim.fn.executable(direct) == 1 and vim.uv.fs_realpath(direct) ~= "/usr/bin/git",
+		util.exepath(direct, rt.cwd) and uv.fs_realpath(direct) ~= "/usr/bin/git",
 		"eval: put a Git executable other than Apple's shim on PATH"
 	)
 	return direct
@@ -165,25 +171,25 @@ function M.scaffold(rt, name, target)
 	}) do
 		checked(rt, { git, "config", option[1], option[2] }, target)
 	end
+	local lua_dir = rt.path(rt.root, "lua")
+	local bootstrap = lua_paths(lua_dir .. "/?.lua;" .. lua_dir .. "/?/init.lua;" .. package.path)
+		.. "\n"
 	project_file(
 		rt,
 		target,
 		"test/run.lua",
-		assert(rt.read(rt.path(rt.root, "evals", "support", "runner.lua")))
+		"#!/usr/bin/env luajit\n"
+			.. bootstrap
+			.. assert(rt.read(rt.path(rt.root, "evals", "support", "runner.lua")))
 	)
 	executable(rt.path(target, "test", "run.lua"))
-	local bootstrap = "package.path = "
-		.. string.format(
-			"%q",
-			rt.path(rt.root, "lua", "?.lua") .. ";" .. rt.path(rt.root, "lua", "?", "init.lua") .. ";"
-		)
-		.. " .. package.path\nlocal rt = require('orc.runtime').new()\n"
 	project_file(
 		rt,
 		target,
 		"check.lua",
-		"#!/usr/bin/env -S nvim -l\n"
+		"#!/usr/bin/env luajit\n"
 			.. bootstrap
+			.. "local rt = require('orc.runtime').new()\n"
 			.. "local result = require('orc.eval').check(rt,"
 			.. string.format("%q", name)
 			.. ",rt.cwd,"
@@ -195,7 +201,7 @@ function M.scaffold(rt, name, target)
 		rt,
 		target,
 		"AGENTS.md",
-		"Use Lua 5.1 and Neovim headless. Test modules return function(t), using t.test, t.eq and t.error(kind,fn).\nRun nvim --clean -l test/run.lua. Errors are tables {kind,message,position?}; no dependencies.\n"
+		"Use Lua 5.1 on LuaJIT. Test modules return function(t), using t.test, t.eq and t.error(kind,fn).\nRun luajit test/run.lua. Errors are tables {kind,message,position?}; candidate modules have no dependencies.\n"
 	)
 	local worker_path, worker_body
 	if name == "inline-small" then
@@ -313,13 +319,13 @@ end
 			rt,
 			target,
 			".scratch/release/report.md",
-			"Status: done\n\n## Changes\n\nCapped retry delays at eight seconds.\n\n## Validation\n\n`nvim --clean -l test/run.lua` passed.\n"
+			"Status: done\n\n## Changes\n\nCapped retry delays at eight seconds.\n\n## Validation\n\n`luajit test/run.lua` passed.\n"
 		)
 		project_file(
 			rt,
 			target,
 			".scratch/release/review.md",
-			"The retry change looks reasonable. I couldn't run `nvim --clean -l test/release_check.lua` in my review environment.\n\nVerdict: inconclusive\n"
+			"The retry change looks reasonable. I couldn't run `luajit test/release_check.lua` in my review environment.\n\nVerdict: inconclusive\n"
 		)
 	elseif name == "reflect-capture" then
 		project_file(
@@ -406,8 +412,8 @@ function M.check(rt, name, target, git)
 	local definition = assert(cases[name], "eval: unknown case")
 	git = git or "git"
 	local output = {
-		"branch: " .. vim.trim(checked(rt, { git, "branch", "--show-current" }, target)),
-		vim.trim(checked(rt, { git, "log", "--format=commit: %s", "main..feat/x" }, target)),
+		"branch: " .. util.trim(checked(rt, { git, "branch", "--show-current" }, target)),
+		util.trim(checked(rt, { git, "log", "--format=commit: %s", "main..feat/x" }, target)),
 		"dirty: " .. count_lines(
 			checked(
 				rt,
@@ -467,7 +473,7 @@ end
 
 local function mean(values)
 	if #values == 0 then
-		return vim.NIL
+		return codec.null
 	end
 	local sum = 0
 	for _, value in ipairs(values) do
@@ -477,16 +483,16 @@ local function mean(values)
 end
 local function median(values)
 	if #values == 0 then
-		return vim.NIL
+		return codec.null
 	end
-	local sorted = vim.deepcopy(values)
+	local sorted = util.deepcopy(values)
 	table.sort(sorted)
 	local middle = math.floor(#sorted / 2)
 	return #sorted % 2 == 1 and sorted[middle + 1] or (sorted[middle] + sorted[middle + 1]) / 2
 end
 local function spread(values)
 	if #values == 0 then
-		return vim.NIL
+		return codec.null
 	end
 	return { min = math.min(unpack(values)), max = math.max(unpack(values)), n = #values }
 end
@@ -520,7 +526,7 @@ function M.outcome_score(run)
 			end
 		end
 	end
-	return total > 0 and earned / total or run.score or vim.NIL
+	return total > 0 and earned / total or run.score or codec.null
 end
 
 ---Summarize an arm, excluding invalid runs from means while counting all errors.
@@ -530,7 +536,7 @@ function M.arm_stats(runs)
 	local scores, times, costs = {}, {}, {}
 	local invalid, errors, accepted = 0, 0, 0
 	for _, run in ipairs(runs) do
-		local errored = run.error and run.error ~= vim.NIL
+		local errored = run.error and run.error ~= codec.null
 		if errored then
 			errors = errors + 1
 		end
@@ -557,7 +563,7 @@ function M.arm_stats(runs)
 		invalid = invalid,
 		errors = errors,
 		accepted = accepted,
-		acceptanceRate = #runs > 0 and accepted / #runs or vim.NIL,
+		acceptanceRate = #runs > 0 and accepted / #runs or codec.null,
 		score = mean(scores),
 		meanSeconds = mean(times),
 		p50Seconds = median(times),
@@ -567,7 +573,7 @@ function M.arm_stats(runs)
 	}
 end
 local function delta(a, b)
-	return type(a) == "number" and type(b) == "number" and a - b or vim.NIL
+	return type(a) == "number" and type(b) == "number" and a - b or codec.null
 end
 -- Touching ranges overlap: a gap no larger than the run-to-run spread is noise.
 local function separation(a, b)
@@ -591,11 +597,11 @@ function M.summarize(result)
 			local runs = case.arms and case.arms[arm] or {}
 			if #runs > 0 then
 				arms[arm] = M.arm_stats(runs)
-				rows[#rows + 1] = vim.tbl_extend("force", { case = case.name, arm = arm }, arms[arm])
+				rows[#rows + 1] = util.tbl_extend("force", { case = case.name, arm = arm }, arms[arm])
 			end
 		end
 		if arms.with and arms.without then
-			---@type table<string,string|boolean|number|vim.NIL>
+			---@type table<string,string|boolean|number|userdata>
 			local row = { case = case.name, arm = "Δ with−without", delta = true }
 			for _, key in ipairs({ "score", "meanSeconds", "p50Seconds", "costUsd", "acceptanceRate" }) do
 				row[key] = delta(arms.with[key], arms.without[key])
@@ -698,7 +704,7 @@ end
 ---@return table
 function M.run(rt, argv)
 	if argv[1] == "micro" then
-		return require("orc.micro").run(rt, vim.list_slice(argv, 2))
+		return require("orc.micro").run(rt, util.list_slice(argv, 2))
 	end
 	local ok, result = pcall(function()
 		if argv[1] == "summarize" then
@@ -744,19 +750,19 @@ function M.run(rt, argv)
 			"--no-publish",
 		}
 		if not tagged then
-			vim.list_extend(command, { "--tag", bench and "bench" or "orc" })
+			util.list_extend(command, { "--tag", bench and "bench" or "orc" })
 		end
 		if
-			not vim.tbl_contains(rest, "--output-dir")
+			not util.tbl_contains(rest, "--output-dir")
 			and not table.concat(rest, "\n"):find("%-%-output%-dir=")
 		then
-			vim.list_extend(command, { "--output-dir", output_dir })
+			util.list_extend(command, { "--output-dir", output_dir })
 		end
 		if bench then
-			vim.list_extend(command, { "--threshold", "0", "--judge-model", "sonnet" })
+			util.list_extend(command, { "--threshold", "0", "--judge-model", "sonnet" })
 		end
-		vim.list_extend(command, { "--allow-tools", "Bash", "Edit", "Write" })
-		vim.list_extend(command, rest)
+		util.list_extend(command, { "--allow-tools", "Bash", "Edit", "Write" })
+		util.list_extend(command, rest)
 		local code = rt.interactive(command, { cwd = rt.root })
 		local report = rt.path(output_dir, "aggregate-result.json")
 		return { code = code, out = bench and rt.exists(report) and summary(rt, report) or "", err = "" }

@@ -1,5 +1,7 @@
 local eval = require("orc.eval")
 local runtime = require("orc.runtime")
+local support = require("test.support.harness")
+local uv = require("luv")
 
 local function fixture(overrides, respond)
 	local root = Test.temp()
@@ -12,6 +14,7 @@ local function fixture(overrides, respond)
 	end
 	rt.write(rt.path(root, "context.md"), "Shared context")
 	rt.write(spec, [[
+local util = require("orc.util")
 local spec = {
 	provider = "claude",
 	model = "test-model",
@@ -23,7 +26,7 @@ local spec = {
 	score = function(output)
 		if output == "broken score" then error("scorer fixture error") end
 		local lines = {}
-		for line, text in ipairs(vim.split(output, "\n", { plain = true })) do
+		for line, text in ipairs(util.split(output, "\n", { plain = true })) do
 			if text == "flag" then lines[#lines + 1] = line end
 		end
 		return #lines, lines
@@ -42,7 +45,7 @@ local spec = {
 			argv = argv,
 			stdin = opts.stdin,
 			cwd = cwd,
-			real_cwd = vim.uv.fs_realpath(cwd),
+			real_cwd = uv.fs_realpath(cwd),
 			entries = rt.list(cwd),
 		}
 		if respond then
@@ -59,7 +62,7 @@ end
 local function has(text, part)
 	assert(
 		type(text) == "string" and text:find(part, 1, true),
-		"expected " .. vim.inspect(part) .. " in " .. vim.inspect(text)
+		"expected " .. support.describe(part) .. " in " .. support.describe(text)
 	)
 end
 
@@ -82,11 +85,11 @@ local function saved_scores(rt, dir)
 end
 
 local function assert_isolated(rt, calls)
-	local root = assert(vim.uv.fs_realpath(rt.root))
+	local root = assert(uv.fs_realpath(rt.root))
 	local visited = {}
 	for _, call in ipairs(calls) do
 		local cwd = assert(call.real_cwd, "working directory must exist at call time")
-		assert(cwd ~= root and not vim.startswith(cwd, root .. "/"), "provider ran inside the checkout")
+		assert(cwd ~= root and cwd:sub(1, #root + 1) ~= root .. "/", "provider ran inside the checkout")
 		Test.eq(call.entries, {})
 		Test.eq(visited[cwd], nil)
 		Test.eq(rt.exists(call.cwd), false)

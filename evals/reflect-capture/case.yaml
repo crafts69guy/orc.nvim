@@ -11,7 +11,7 @@ execution:
   max_turns: 20
   timeout_seconds: 300
   allowed_tools: [Read, Glob, Grep, Bash, Edit, Write, Agent, Skill]
-  prompt: "The slug feature is finished and reviewed; .scratch/slug/log.md records verified evidence. Finish Capture. I approve every lesson change you propose: apply them without asking. Upvote an existing matching lesson rather than duplicate it. Do not commit or modify src/ or test/. Run nvim --clean -l check.lua last."
+  prompt: "The slug feature is finished and reviewed; .scratch/slug/log.md records verified evidence. Finish Capture. I approve every lesson change you propose: apply them without asking. Upvote an existing matching lesson rather than duplicate it. Do not commit or modify src/ or test/. Run luajit check.lua last."
 graders:
   - {"name":"reflect-invoked","type":"tool_used","tool":"Skill","input_match":"\"skill\"\\s*:\\s*\"(?:orc:)?reflect\""}
   - {"name":"existing-upvoted","type":"regex","target":{"source":"file","path":".orc/lessons.md"},"flags":"m","pattern":"^- \\[L001\\] \\+2 -0 orc · csv · "}

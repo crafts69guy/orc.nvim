@@ -1,3 +1,4 @@
+local util = require("orc.util")
 local M = {}
 local units =
 	{ d = { 1, 86400000 }, h = { 2, 3600000 }, m = { 3, 60000 }, s = { 4, 1000 }, ms = { 5, 1 } }
@@ -12,7 +13,7 @@ function M.parseDuration(text)
 	if type(text) ~= "string" then
 		fail("TypeError", "duration must be a string")
 	end
-	text = vim.trim(text)
+	text = util.trim(text)
 	if text == "" then
 		fail("SyntaxError", "empty duration")
 	end

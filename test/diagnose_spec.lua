@@ -1,5 +1,6 @@
 local cli = require("orc.cli")
 local runtime = require("orc.runtime")
+local util = require("orc.util")
 
 local function fixture()
 	local root, checkout = Test.temp(), Test.temp()
@@ -12,7 +13,7 @@ local function fixture()
 		local path = rt.path(root, ".orc", "workers", task .. ".json")
 		rt.write(
 			path,
-			rt.encode(vim.tbl_extend("force", {
+			rt.encode(util.tbl_extend("force", {
 				feature = "feature",
 				task = task,
 				kind = "codex",
@@ -180,13 +181,13 @@ Test.test("diagnose uses exec logs as fallback without counting a rollout twice"
 			{ type = "thread.started", thread_id = run },
 			{ type = "turn.started" },
 			{ type = "item.started", item = item },
-			{ type = "item.completed", item = vim.tbl_extend("force", item, { exit_code = code }) },
+			{ type = "item.completed", item = util.tbl_extend("force", item, { exit_code = code }) },
 			{
 				type = "turn.completed",
 				usage = { input_tokens = 3, cached_input_tokens = 2, output_tokens = 2 },
 			},
 		}
-		rt.write(path, table.concat(vim.tbl_map(rt.encode, events), "\n"))
+		rt.write(path, table.concat(util.tbl_map(rt.encode, events), "\n"))
 		return path
 	end
 	record("exec", { transport = "exec", previousRunId = "previous" })

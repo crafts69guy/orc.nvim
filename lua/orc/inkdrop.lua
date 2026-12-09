@@ -1,9 +1,11 @@
+local codec = require("orc.codec")
+local util = require("orc.util")
 local M = {}
 local BEGIN, END = "<!-- orc:begin -->", "<!-- orc:end -->"
 local USAGE =
 	"usage: orc inkdrop init [--book name] [--parent name] [--create] [--move] | inbox [--json] | claim <note-id> <feature> | push <feature> [--done] | pull <feature> | lessons\n"
 local function trim(s)
-	return vim.trim(s or "")
+	return util.trim(s or "")
 end
 local function fail(message)
 	error("orc inkdrop: " .. message, 0)
@@ -16,10 +18,10 @@ local function root(rt, cwd)
 	return main
 end
 local function nullable(value)
-	return value ~= nil and value ~= vim.NIL and value ~= ""
+	return value ~= nil and value ~= codec.null and value ~= ""
 end
 local function epoch(rt)
-	return vim.fn.strptime("%Y-%m-%dT%H:%M:%S%z", (rt.now():gsub("Z$", "+0000"))) * 1000
+	return (util.timestamp(rt.now()) or 0) * 1000
 end
 
 ---Read this repository's notebook mapping without contacting Inkdrop.
@@ -33,9 +35,9 @@ function M.config(rt, cwd)
 		values[key] = trim(value)
 	end
 	return {
-		book = values["orc.inkdropbook"] or vim.NIL,
-		bookName = values["orc.inkdropbookname"] or vim.NIL,
-		tag = values["orc.inkdroptag"] or vim.NIL,
+		book = values["orc.inkdropbook"] or rt.null,
+		bookName = values["orc.inkdropbookname"] or rt.null,
+		tag = values["orc.inkdroptag"] or rt.null,
 	}
 end
 
@@ -192,7 +194,7 @@ local function server(rt)
 	if suffix ~= "" and not suffix:match("^:%d+$") then
 		fail("INKDROP_LOCAL_SERVER_URL is not a valid URL")
 	end
-	local auth = vim.base64.encode(env.INKDROP_LOCAL_USERNAME .. ":" .. env.INKDROP_LOCAL_PASSWORD)
+	local auth = codec.base64(env.INKDROP_LOCAL_USERNAME .. ":" .. env.INKDROP_LOCAL_PASSWORD)
 	return { base = scheme:lower() .. "://" .. authority, auth = "Basic " .. auth }
 end
 local function escape(value)
@@ -207,7 +209,7 @@ local function request(rt, srv, method, path, opts)
 	local url = srv.base .. path
 	if opts.query then
 		local query = {}
-		for _, key in ipairs(vim.tbl_keys(opts.query)) do
+		for _, key in ipairs(util.tbl_keys(opts.query)) do
 			query[#query + 1] = escape(key) .. "=" .. escape(opts.query[key])
 		end
 		table.sort(query)
@@ -377,7 +379,7 @@ local function push_feature(rt, cwd, feature, done)
 		updatedAt = time,
 	}
 	local id = create(ctx, "note", note)
-	write_link(ctx, dir, { noteId = id, specHash = vim.fn.sha256(M.spec(note.body)) })
+	write_link(ctx, dir, { noteId = id, specHash = codec.sha256(M.spec(note.body)) })
 	return "created " .. id .. "\n"
 end
 local function attempt(fn)
@@ -430,7 +432,7 @@ function M.remote_key(url)
 end
 local function repo_key(ctx)
 	local r = ctx.rt.exec({ "git", "remote", "get-url", "origin" }, { cwd = ctx.root })
-	return r.code == 0 and M.remote_key(r.stdout) or vim.fs.basename(ctx.root)
+	return r.code == 0 and M.remote_key(r.stdout) or util.fs.basename(ctx.root)
 end
 local function identity(note)
 	local body = note.body or ""
@@ -438,7 +440,7 @@ local function identity(note)
 	return at and ("\n" .. body:sub(at.first, at.last)):match("\nlesson: ([^\r\n]+)") or nil
 end
 local function has(tags, id)
-	return vim.tbl_contains(tags or {}, id)
+	return util.tbl_contains(tags or {}, id)
 end
 local function relocate(ctx, old, target, move, tag, lesson)
 	local found = ctx.call("GET", "/notes", { query = { keyword = "bookId:" .. old, limit = 1000 } })
@@ -474,7 +476,7 @@ local function relocate(ctx, old, target, move, tag, lesson)
 end
 local function init(rt, flags)
 	local ctx = setup(rt, rt.cwd, false)
-	local name = flags.book or vim.fs.basename(ctx.root)
+	local name = flags.book or util.fs.basename(ctx.root)
 	local parent_result = rt.exec(
 		{ "git", "config", "--get", "orc.inkdropParent" },
 		{ cwd = ctx.root }
@@ -500,7 +502,7 @@ local function init(rt, flags)
 		end
 		local time = epoch(rt)
 		local doc =
-			{ name = book_name, parentBookId = parent_id or vim.NIL, createdAt = time, updatedAt = time }
+			{ name = book_name, parentBookId = parent_id or rt.null, createdAt = time, updatedAt = time }
 		doc._id = create(ctx, "book", doc)
 		return doc
 	end
@@ -585,7 +587,7 @@ local function claim(rt, id, feature)
 	end)
 	local spec = M.spec(doc.body)
 	rt.mkdir(dir)
-	write_link(ctx, dir, { noteId = id, specHash = vim.fn.sha256(spec) })
+	write_link(ctx, dir, { noteId = id, specHash = codec.sha256(spec) })
 	return "# " .. doc.title .. "\n\n" .. spec .. "\n"
 end
 local function pull(rt, feature)
@@ -598,7 +600,7 @@ local function pull(rt, feature)
 	local doc = ctx.call("GET", "/" .. link.noteId)
 	intact(doc.body or "", link.noteId)
 	local spec = M.spec(doc.body or "")
-	local hash = vim.fn.sha256(spec)
+	local hash = codec.sha256(spec)
 	if hash == link.specHash then
 		return "changed: no\n"
 	end
@@ -612,8 +614,8 @@ end
 ---@param lesson table
 ---@return table
 function M.render_lesson(repo, lesson)
-	local count = vim.fn.strchars(lesson.text)
-	local title = count > 60 and (vim.fn.strcharpart(lesson.text, 0, 59) .. "…") or lesson.text
+	local count = util.utf8_count(lesson.text)
+	local title = count > 60 and (util.utf8_prefix(lesson.text, 59) .. "…") or lesson.text
 	return {
 		title = repo .. ":" .. lesson.id .. " " .. title,
 		block = BEGIN .. "\n" .. defuse(
@@ -720,7 +722,7 @@ end
 ---@param argv string[]
 ---@return table
 function M.run(rt, argv)
-	local sub, rest = argv[1], vim.list_slice(argv, 2)
+	local sub, rest = argv[1], util.list_slice(argv, 2)
 	local function dispatch()
 		if sub == "init" then
 			local flags, positions = require("orc.args").parse(

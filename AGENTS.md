@@ -1,6 +1,6 @@
 # orc.nvim
 
-Fresh Lua 5.1 implementation for Neovim >= 0.11 and Rex. All owned runtime code
+Standalone Lua 5.1 implementation on LuaJIT 2.1 with Rex integration. All owned runtime code
 is Lua; there is no Node/JavaScript or legacy orc runtime bridge. The optional
 shared Inkdrop service uses pinned external proxy/backend dependencies.
 No Herdr or semantic-index integration.
@@ -10,10 +10,10 @@ Do not overwrite user changes. Documentation and exported Lua interfaces need
 LuaLS annotations. Markdown is canonical for roles, rules and skills.
 
 This rewrite explicitly uses implementer subagents in isolated git worktrees.
-Follow .scratch/lua-rewrite/plan.md and your assigned ownership. Do not edit
+Follow .scratch/standalone-lua/plan.md and your assigned ownership. Do not edit
 another task's files. Do not publish, push, or create a remote repository.
 
-Validation: `nvim --clean -l test/run.lua`, `stylua --check lua test scripts bin/orc plugin evals`,
+Validation: `luajit test/run.lua`, `stylua --check lua test scripts bin/orc evals`,
 and the whole-tree `lua-language-server --check . --checklevel=Warning` command in
 [README Development](README.md#development).
 Coverage must report lines, branches and functions separately, each >=90%.

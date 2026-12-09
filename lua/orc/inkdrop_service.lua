@@ -1,5 +1,7 @@
+local codec = require("orc.codec")
+local util = require("orc.util")
+local uv = require("luv")
 local M = {}
-local uv = vim.uv
 local LABEL = "io.crafts69guy.orc.inkdrop-mcp"
 local PREFIX = "orc inkdrop-mcp: "
 local INKDROP_PACKAGE_VERSION = "1.10.0"
@@ -49,7 +51,7 @@ end
 
 local function json(rt, body, message)
 	local ok, data = pcall(rt.decode, body or "")
-	need(ok and type(data) == "table" and not vim.islist(data), message)
+	need(ok and type(data) == "table" and not codec.islist(data), message)
 	return data
 end
 
@@ -82,7 +84,7 @@ end
 
 local function darwin(rt)
 	need(
-		vim.trim(checked(rt, { "uname", "-s" }, nil, "cannot inspect platform")) == "Darwin",
+		util.trim(checked(rt, { "uname", "-s" }, nil, "cannot inspect platform")) == "Darwin",
 		"launchd control requires macOS"
 	)
 end
@@ -94,14 +96,14 @@ end
 local function intact(rt, paths, data)
 	private(paths.backend, "file")
 	need(
-		vim.fn.sha256(need(rt.read(paths.backend), "missing backend configuration"))
+		codec.sha256(need(rt.read(paths.backend), "missing backend configuration"))
 			== data.service.backendHash,
 		"backend configuration changed; refusing service control"
 	)
 	local stat = uv.fs_lstat(paths.plist)
 	need(stat and stat.type == "file" and stat.uid == uv.getuid(), "service plist ownership mismatch")
 	need(
-		vim.fn.sha256(need(rt.read(paths.plist), "missing service plist")) == data.service.plistHash,
+		codec.sha256(need(rt.read(paths.plist), "missing service plist")) == data.service.plistHash,
 		"service plist changed; refusing service control"
 	)
 end
@@ -168,7 +170,7 @@ local function plist(paths, proxy, port)
 	for _, argument in ipairs(args) do
 		lines[#lines + 1] = "<string>" .. xml(argument) .. "</string>"
 	end
-	vim.list_extend(lines, {
+	util.list_extend(lines, {
 		"</array>",
 		"<key>WorkingDirectory</key><string>" .. xml(paths.dir) .. "</string>",
 		"<key>RunAtLoad</key><true/>",
@@ -198,7 +200,7 @@ local function install(rt, flags, paths)
 	)
 	need(version:match("%f[%d]0%.13%.3%f[^%d.]") ~= nil, "mcp-proxy 0.13.3 is required")
 	checked(rt, { flags.node, "--version" }, { timeout = 3000 }, "cannot inspect Node executable")
-	local package_path = rt.path(vim.fs.dirname(vim.fs.dirname(flags.backend)), "package.json")
+	local package_path = rt.path(util.fs.dirname(util.fs.dirname(flags.backend)), "package.json")
 	local package = json(rt, rt.read(package_path), "cannot inspect Inkdrop package")
 	need(
 		package.name == "@inkdropapp/mcp-server" and package.version == INKDROP_PACKAGE_VERSION,
@@ -236,8 +238,8 @@ local function install(rt, flags, paths)
 		node = flags.node,
 		backend = flags.backend,
 		port = port,
-		backendHash = vim.fn.sha256(backend),
-		plistHash = vim.fn.sha256(body),
+		backendHash = codec.sha256(backend),
+		plistHash = codec.sha256(body),
 	}
 	directory(rt, paths.dir)
 	return locked(paths.config, function()
@@ -245,8 +247,8 @@ local function install(rt, flags, paths)
 			local current = settings(rt, paths)
 			service.backendHash = current.service.backendHash
 			need(
-				vim.deep_equal(current.service, service)
-					and vim.deep_equal(
+				util.deep_equal(current.service, service)
+					and util.deep_equal(
 						json(rt, rt.read(paths.backend), "invalid backend configuration"),
 						rt.decode(backend)
 					),
@@ -262,7 +264,7 @@ local function install(rt, flags, paths)
 		directory(rt, paths.dir)
 		directory(rt, paths.backups)
 		need(#rt.list(paths.backups) == 0, "unmanaged migration backups already exist")
-		rt.mkdir(vim.fs.dirname(paths.plist))
+		rt.mkdir(util.fs.dirname(paths.plist))
 		local created = {}
 		local ok = pcall(function()
 			for _, entry in ipairs({
@@ -320,7 +322,7 @@ local function strip_comment(line)
 end
 
 local function key_prefix(text)
-	text = vim.trim(text)
+	text = util.trim(text)
 	local quote = text:sub(1, 1)
 	local key = quote == '"' and text:match('^"([^"]*)"')
 		or quote == "'" and text:match("^'([^']*)'")
@@ -328,11 +330,11 @@ local function key_prefix(text)
 	if not key then
 		return nil, text
 	end
-	return key, vim.trim(text:sub(#key + ((quote == '"' or quote == "'") and 3 or 1)))
+	return key, util.trim(text:sub(#key + ((quote == '"' or quote == "'") and 3 or 1)))
 end
 
 local function header(line)
-	local text = vim.trim(strip_comment(line))
+	local text = util.trim(strip_comment(line))
 	if text:sub(1, 1) ~= "[" then
 		return nil
 	end
@@ -465,7 +467,7 @@ local function codex_body(source, url, rt)
 			need(not opened, "multiline TOML transport values are unsupported")
 			-- Credentials belong only in the private service backend configuration.
 		elseif section[1] == "mcp_servers" and section[2] == "inkdrop" and not section[3] then
-			local code = vim.trim(strip_comment(line))
+			local code = util.trim(strip_comment(line))
 			local key, value = code:match("^([%w_-]+)%s*=%s*(.*)$")
 			if not key then
 				key, value = code:match('^"([%w_-]+)"%s*=%s*(.*)$')
@@ -479,7 +481,7 @@ local function codex_body(source, url, rt)
 				lines[#lines + 1] = raw
 			end
 		else
-			local code = vim.trim(strip_comment(line))
+			local code = util.trim(strip_comment(line))
 			local first, rest = key_prefix(code)
 			need(
 				not (section[1] == "mcp_servers" and not section[2] and first == "inkdrop"),
@@ -506,8 +508,7 @@ local function codex_body(source, url, rt)
 end
 
 local function validate_codex(rt, body, url)
-	local folder =
-		need(uv.fs_mkdtemp(vim.fn.tempname() .. "-XXXXXX"), "cannot stage Codex configuration")
+	local folder = need(util.fs.mkdtemp("orc-codex"), "cannot stage Codex configuration")
 	local ok, result = pcall(function()
 		write_private(rt, rt.path(folder, "config.toml"), body)
 		local output = checked(
@@ -549,7 +550,7 @@ local function provider_file(rt, flags)
 end
 
 local function receipt_path(rt, paths, provider, file)
-	return rt.path(paths.backups, provider .. "-" .. vim.fn.sha256(file):sub(1, 20) .. ".json")
+	return rt.path(paths.backups, provider .. "-" .. codec.sha256(file):sub(1, 20) .. ".json")
 end
 
 locked = function(file, fn)
@@ -579,14 +580,14 @@ local function migrate(rt, flags, paths, data)
 			doc.mcpServers == nil or type(doc.mcpServers) == "table",
 			"invalid Claude MCP configuration"
 		)
-		doc.mcpServers = doc.mcpServers or vim.empty_dict()
+		doc.mcpServers = doc.mcpServers or codec.empty_object()
 		local entry = doc.mcpServers.inkdrop or {}
 		need(type(entry) == "table", "invalid Claude Inkdrop entry")
 		for _, key in ipairs({ "headers", "headersHelper", "oauth", "auth" }) do
 			local value = entry[key]
 			need(
 				value == nil
-					or value == vim.NIL
+					or value == rt.null
 					or value == ""
 					or type(value) == "table" and next(value) == nil,
 				"Claude Inkdrop transport authentication requires explicit review before migration"
@@ -621,8 +622,8 @@ local function migrate(rt, flags, paths, data)
 			provider = flags.provider,
 			file = file,
 			backup = backup,
-			beforeHash = vim.fn.sha256(source),
-			afterHash = vim.fn.sha256(body),
+			beforeHash = codec.sha256(source),
+			afterHash = codec.sha256(body),
 			afterEntry = after_entry,
 		}
 		write_private(rt, receipt, rt.encode(document) .. "\n")
@@ -647,7 +648,7 @@ local function claude_restored(rt, doc, current, source)
 		not ok
 		or type(live) ~= "table"
 		or type(live.mcpServers) ~= "table"
-		or not vim.deep_equal(live.mcpServers.inkdrop, doc.afterEntry)
+		or not util.deep_equal(live.mcpServers.inkdrop, doc.afterEntry)
 	then
 		return nil
 	end
@@ -656,7 +657,7 @@ local function claude_restored(rt, doc, current, source)
 	live.mcpServers.inkdrop = servers.inkdrop
 	-- An emptied Lua table would encode as a JSON array.
 	if next(live.mcpServers) == nil then
-		live.mcpServers = vim.empty_dict()
+		live.mcpServers = codec.empty_object()
 	end
 	return rt.encode(live) .. "\n"
 end
@@ -676,7 +677,7 @@ local function rollback(rt, flags, paths)
 	)
 	private(doc.backup, "file")
 	local source = need(rt.read(doc.backup), "cannot read migration backup")
-	need(vim.fn.sha256(source) == doc.beforeHash, "migration backup changed")
+	need(codec.sha256(source) == doc.beforeHash, "migration backup changed")
 	return locked(file, function()
 		local stat = uv.fs_lstat(file)
 		need(
@@ -685,7 +686,7 @@ local function rollback(rt, flags, paths)
 		)
 		---@cast stat -nil
 		local current = need(rt.read(file), "cannot read provider configuration")
-		local hash = vim.fn.sha256(current)
+		local hash = codec.sha256(current)
 		local restored
 		if hash ~= doc.afterHash and hash ~= doc.beforeHash then
 			restored = claude_restored(rt, doc, current, source)
@@ -723,7 +724,7 @@ local function execute(rt, argv)
 		rollback = { provider = "string", file = "string" },
 	}
 	need(specs[command], usage)
-	local flags, rest = require("orc.args").parse(vim.list_slice(argv, 2), specs[command])
+	local flags, rest = require("orc.args").parse(util.list_slice(argv, 2), specs[command])
 	need(#rest == 0, usage)
 	local config = require("orc.inkdrop_mcp")
 	local paths = config.paths(rt)
@@ -752,7 +753,7 @@ local function execute(rt, argv)
 		end
 		if
 			command == "status"
-			and vim.trim(checked(rt, { "uname", "-s" }, nil, "cannot inspect platform")) ~= "Darwin"
+			and util.trim(checked(rt, { "uname", "-s" }, nil, "cannot inspect platform")) ~= "Darwin"
 		then
 			return {
 				code = 0,

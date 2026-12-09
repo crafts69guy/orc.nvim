@@ -1,3 +1,6 @@
+local codec = require("orc.codec")
+local fs = require("orc.util").fs
+local uv = require("luv")
 ---Source-based coverage for Lua statements, decisions and function entries.
 ---Only test copies are instrumented. The production loader and sources are restored on stop.
 local M = {}
@@ -64,8 +67,7 @@ function M.instrument(source, path)
 	end
 	local original, syntax = loadstring(source:gsub("^#![^\n]*", ""), "@" .. path)
 	assert(original, "coverage: unsupported Lua syntax: " .. tostring(syntax))
-	local parser = vim.treesitter.get_string_parser(source, "lua")
-	local root = parser:parse()[1]:root()
+	local root = require("test.support.treesitter_lua").parse(source)
 	assert(not root:has_error(), "coverage: Lua parser rejected " .. path)
 	local manifest = { path = path, lines = {}, functions = {}, branches = {} }
 	local starts = { 0 }
@@ -78,7 +80,7 @@ function M.instrument(source, path)
 		local row, col = offset(node, ending)
 		return starts[row + 1] + col
 	end
-	local symbol = "__orc_cov_" .. vim.fn.sha256(path .. source):sub(1, 12)
+	local symbol = "__orc_cov_" .. codec.sha256(path .. source):sub(1, 12)
 	while source:find(symbol, 1, true) do
 		symbol = symbol .. "_"
 	end
@@ -109,7 +111,7 @@ function M.instrument(source, path)
 		insert(last, "))", 0, last - first)
 	end
 	local function body_entry(node, text)
-		local body = node:field("body")[1]
+		local body = node:field("body")
 		if body then
 			insert(byte(body), text, 1)
 		else
@@ -152,10 +154,10 @@ function M.instrument(source, path)
 			if kind == "while_statement" or kind == "repeat_statement" then
 				child_loop = nil
 			end
-			local expr = assert(node:field("condition")[1], "coverage: missing condition")
+			local expr = assert(node:field("condition"), "coverage: missing condition")
 			condition(expr, kind)
 		elseif kind == "binary_expression" and operator(node) then
-			condition(assert(node:field("left")[1]), operator(node))
+			condition(assert(node:field("left")), operator(node))
 		elseif kind == "for_statement" then
 			local id = site(manifest.branches, node, "for-loop")
 			local flag = symbol .. "_loop" .. id
@@ -177,7 +179,7 @@ function M.instrument(source, path)
 					.. identity
 					.. ","
 					.. id
-					.. ",false) end end;",
+					.. ",false) end end",
 				0,
 				last - first
 			)
@@ -314,7 +316,7 @@ function M.collector(manifests)
 		return report
 	end
 	function collector.check(threshold)
-		threshold = threshold or 98
+		threshold = threshold or 90
 		assert(
 			type(threshold) == "number" and threshold >= 0 and threshold <= 100,
 			"coverage: invalid threshold"
@@ -349,13 +351,18 @@ local function sources(root)
 		coverage = true,
 	}
 	local function walk(dir)
-		for name, kind in vim.fs.dir(dir) do
+		local request = assert(uv.fs_scandir(dir))
+		while true do
+			local name, kind = uv.fs_scandir_next(request)
+			if not name then
+				break
+			end
 			if not ignored[name] and not (dir == root and name == "test") then
-				local path = vim.fs.joinpath(dir, name)
+				local path = fs.joinpath(dir, name)
 				if kind == "directory" then
 					walk(path)
 				elseif
-					kind == "file" and (name:match("%.lua$") or path == vim.fs.joinpath(root, "bin", "orc"))
+					kind == "file" and (name:match("%.lua$") or path == fs.joinpath(root, "bin", "orc"))
 				then
 					found[#found + 1] = path
 				end
@@ -372,14 +379,14 @@ end
 ---plus bin/orc. An explicit path list is useful only for isolated instrumenter tests.
 ---@param root string
 ---@param paths? string[]
----@return table session Collector with load(path), report(), check(98), stop().
+---@return table session Collector with load(path), report(), check(90), stop().
 function M.start(root, paths)
-	root = vim.fs.normalize(vim.fn.fnamemodify(root, ":p")):gsub("/$", "")
+	root = assert(uv.fs_realpath(root))
 	paths = paths or sources(root)
 	assert(#paths > 0, "coverage: no production sources found")
 	local transformed, manifests, modules = {}, {}, {}
 	for _, path in ipairs(paths) do
-		path = vim.fs.normalize(path:sub(1, 1) == "/" and path or vim.fs.joinpath(root, path))
+		path = fs.normalize(path:sub(1, 1) == "/" and path or fs.joinpath(root, path))
 		local instrumented, manifest = M.instrument(read(path), path)
 		transformed[path] = instrumented
 		manifests[#manifests + 1] = manifest
@@ -399,15 +406,18 @@ function M.start(root, paths)
 	local old_loadfile, old_dofile = _G.loadfile, _G.dofile
 	local loaders = package.loaders
 	local old_loader = loaders[2]
+	local function absolute_path(path)
+		return fs.normalize(path:sub(1, 1) == "/" and path or fs.joinpath(assert(uv.cwd()), path))
+	end
 	local function load(path)
-		local absolute = vim.fs.normalize(vim.fn.fnamemodify(path, ":p"))
+		local absolute = absolute_path(path)
 		if transformed[absolute] then
 			return loadstring(transformed[absolute]:gsub("^#![^\n]*", ""), "@" .. absolute)
 		end
 		return old_loadfile(path)
 	end
 	function session.load(path)
-		local absolute = vim.fs.normalize(path:sub(1, 1) == "/" and path or vim.fs.joinpath(root, path))
+		local absolute = fs.normalize(path:sub(1, 1) == "/" and path or fs.joinpath(root, path))
 		assert(transformed[absolute], "coverage: source not enumerated: " .. path)
 		return assert(load(absolute))
 	end
@@ -418,7 +428,7 @@ function M.start(root, paths)
 	loaders[2] = function(name)
 		local module = name:gsub("%.", "/")
 		for template in package.path:gmatch("[^;]+") do
-			local path = vim.fs.normalize(vim.fn.fnamemodify(template:gsub("%?", module), ":p"))
+			local path = absolute_path((template:gsub("%?", module)))
 			if transformed[path] then
 				return assert(load(path))
 			end

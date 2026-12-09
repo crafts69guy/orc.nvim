@@ -1,3 +1,5 @@
+local codec = require("orc.codec")
+local util = require("orc.util")
 local M = {}
 
 ---@class orc.MicroSpec
@@ -128,7 +130,7 @@ local function run_rep(rt, spec, cap, prompt, file)
 			"-",
 		}
 	end
-	local cwd = assert(vim.uv.fs_mkdtemp(vim.fn.tempname() .. "-XXXXXX"))
+	local cwd = assert(util.fs.mkdtemp("orc-micro"))
 	local started, result = pcall(rt.exec, command, { cwd = cwd, stdin = prompt })
 	rt.remove(cwd)
 	if not started then
@@ -152,8 +154,8 @@ local function run_rep(rt, spec, cap, prompt, file)
 	end
 	if
 		not finite(score)
-		or not vim.islist(flagged)
-		or not vim.iter(flagged):all(positive_integer)
+		or not codec.islist(flagged)
+		or #util.tbl_filter(positive_integer, flagged) ~= #flagged
 	then
 		return {
 			file = file,
@@ -189,7 +191,7 @@ local function summarize(dir, names, arms)
 			end
 		end
 	end
-	return table.concat(vim.list_extend(lines, matches), "\n") .. "\n"
+	return table.concat(util.list_extend(lines, matches), "\n") .. "\n"
 end
 
 local function run(rt, argv)
@@ -209,7 +211,7 @@ local function run(rt, argv)
 	local spec = load_spec(rt, path)
 	local reps = pilot and 1 or spec.reps
 	assert(pilot or reps >= 5, "reps must be at least 5 unless using --pilot")
-	local names = vim.tbl_keys(spec.arms)
+	local names = util.tbl_keys(spec.arms)
 	table.sort(names)
 	local calls = #names * reps
 	assert(positive_integer(calls), "planned call count exceeds the supported integer range")
@@ -232,7 +234,7 @@ local function run(rt, argv)
 	else
 		assert(rt.env.ORC_EVAL_CODEX == "1", "Codex requires ORC_EVAL_CODEX=1")
 	end
-	local context = read(rt, rt.path(vim.fs.dirname(path), spec.context), "context")
+	local context = read(rt, rt.path(util.fs.dirname(path), spec.context), "context")
 	local prompts = {}
 	for _, name in ipairs(names) do
 		local guidance = spec.arms[name].guidance

@@ -1,3 +1,5 @@
+local codec = require("orc.codec")
+local util = require("orc.util")
 local M = {}
 
 ---Parse flat agent frontmatter and its instruction body.
@@ -9,7 +11,7 @@ function M.parse(text)
 	assert(header, "agent is missing frontmatter")
 	local data = {}
 	for key, value in header:gmatch("([%w_-]+):[ \t]*([^\n]*)") do
-		value = vim.trim(value)
+		value = util.trim(value)
 		local quote = value:sub(1, 1)
 		if (quote == '"' or quote == "'") and value:sub(-1) == quote then
 			value = value:sub(2, -2)
@@ -18,7 +20,7 @@ function M.parse(text)
 	end
 	assert(data.name and data.name ~= "", "agent is missing name")
 	assert(data.description and data.description ~= "", "agent is missing description")
-	return data, vim.trim(body)
+	return data, util.trim(body)
 end
 
 ---Generate Codex TOML from one canonical agent; model choice remains inherited.
@@ -29,12 +31,12 @@ function M.render(text, name)
 	local data, body = M.parse(text)
 	local lines = {
 		"# GENERATED from agents/" .. name .. "; run scripts/gen-agents.lua.",
-		"name = " .. vim.json.encode(data.name),
-		"description = " .. vim.json.encode(data.description),
+		"name = " .. codec.encode(data.name),
+		"description = " .. codec.encode(data.description),
 	}
 	if data.effort then
 		lines[#lines + 1] = "model_reasoning_effort = "
-			.. vim.json.encode(data.effort == "max" and "xhigh" or data.effort)
+			.. codec.encode(data.effort == "max" and "xhigh" or data.effort)
 	end
 	local sandbox = data["codex-sandbox"]
 	local tools = data.tools or "Write"
@@ -47,9 +49,9 @@ function M.render(text, name)
 		sandbox = "read-only"
 	end
 	if sandbox and sandbox ~= "inherit" then
-		lines[#lines + 1] = "sandbox_mode = " .. vim.json.encode(sandbox)
+		lines[#lines + 1] = "sandbox_mode = " .. codec.encode(sandbox)
 	end
-	lines[#lines + 1] = "developer_instructions = " .. vim.json.encode(body)
+	lines[#lines + 1] = "developer_instructions = " .. codec.encode(body)
 	return table.concat(lines, "\n") .. "\n"
 end
 

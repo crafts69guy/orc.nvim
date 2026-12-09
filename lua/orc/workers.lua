@@ -1,3 +1,6 @@
+local codec = require("orc.codec")
+local util = require("orc.util")
+local uv = require("luv")
 local M = {}
 local review_delta = require("orc.review_delta")
 local serial = 0
@@ -17,6 +20,7 @@ local TERMINAL_FLAVOR = TERMINAL_CREATOR .. ".shell"
 ---@field usage? table<string,number> Last completed exec turn's token usage.
 ---@field rateLimited? boolean Exec errors indicated a usage or rate limit.
 ---@field execFinished? boolean Runner has saved final usage and child exit status.
+---@field execHandshake? boolean Launch passes its run ID to the Exec runner.
 ---@field role 'implementer'|'scoper' Missing roles in older records default to implementer.
 ---@field level 'default'|'high'|'max' ORC_LEVEL at start; missing levels default to default.
 ---@field risk? 'non-risky'|'risky' Immutable declaration for this worker.
@@ -66,11 +70,15 @@ local function main_root(rt, cwd)
 end
 
 local function key(task, path)
-	return vim.fn.sha256(path .. "\0" .. task)
+	return codec.sha256(path .. "\0" .. task)
 end
 
 local function record_path(rt, root, task, path)
 	return rt.path(root, ".orc", "workers", key(task, path) .. ".json")
+end
+
+local function exec_lock(file, run_id)
+	return file .. "." .. run_id .. ".exec.lock"
 end
 
 local function read_record(rt, file)
@@ -115,7 +123,7 @@ end
 
 -- The state lock is held for milliseconds, so an old directory is a crashed holder.
 local function stale_lock(lock)
-	local stat = vim.uv.fs_stat(lock)
+	local stat = uv.fs_stat(lock)
 	return stat ~= nil and os.time() - stat.mtime.sec > 60
 end
 
@@ -126,7 +134,7 @@ end
 ---@return any
 local function with_task_lock(rt, file, fn, wait)
 	local lock = file .. ".lock"
-	rt.mkdir(vim.fs.dirname(file))
+	rt.mkdir(util.fs.dirname(file))
 	local deadline = rt.clock() + 5000
 	while not rt.mkdir_lock(lock) do
 		assert(
@@ -160,10 +168,21 @@ local function with_task_lock(rt, file, fn, wait)
 	return value
 end
 
-local function save(rt, record, mode)
+---@param record orc.Worker
+---@return string?
+local function exec_terminal_state(record)
+	if record.rateLimited then
+		return "rate-limited"
+	end
+	if record.execFinished then
+		return record.exitCode == 0 and "exited" or "error"
+	end
+end
+
+local function save(rt, record, mode, fields)
 	local file = record_path(rt, record.root, record.task, record.path)
 	local lock = file .. ".state.lock"
-	rt.mkdir(vim.fs.dirname(file))
+	rt.mkdir(util.fs.dirname(file))
 	local deadline = rt.clock() + 5000
 	while not rt.mkdir_lock(lock) do
 		if stale_lock(lock) then
@@ -179,6 +198,19 @@ local function save(rt, record, mode)
 	local ok, err = pcall(function()
 		local latest = read_record(rt, file)
 		local stale_event = false
+		if mode == "exec" then
+			assert(
+				latest and latest.runId == record.runId and latest.blockId == record.blockId,
+				"orc worker: current run changed while saving runner state"
+			)
+			if latest.state == "closed" then
+				return
+			end
+			for name, value in pairs(fields) do
+				latest[name] = value
+			end
+			record = latest
+		end
 		if mode == "validation" then
 			assert(
 				latest
@@ -229,6 +261,9 @@ local function save(rt, record, mode)
 				record.reviewPin = latest.reviewPin
 				record.validation = latest.validation
 				if record.transport == "exec" and mode ~= "exec" then
+					record.blockId = latest.blockId or record.blockId
+					record.windowId = latest.windowId or record.windowId
+					record.process = latest.process or record.process
 					for _, field in ipairs({ "threadId", "usage", "exitCode", "rateLimited", "execFinished" }) do
 						if latest[field] ~= nil then
 							record[field] = latest[field]
@@ -237,7 +272,7 @@ local function save(rt, record, mode)
 				end
 				record.acknowledged = record.acknowledged or latest.acknowledged
 				stale_event = (latest.eventRevision or 0) > (record.eventRevision or 0)
-				if (mode == "snapshot" or mode == "event" or mode == "exec") and stale_event then
+				if (mode == "snapshot" or mode == "event") and stale_event then
 					record.state = latest.state
 					record.inputReady = false
 				end
@@ -249,11 +284,7 @@ local function save(rt, record, mode)
 			end
 		end
 		if record.state ~= "closed" then
-			if record.rateLimited then
-				record.state = "rate-limited"
-			elseif record.execFinished then
-				record.state = record.exitCode == 0 and "exited" or "error"
-			end
+			record.state = exec_terminal_state(record) or record.state
 		end
 		record.revision = (latest and latest.revision or 0) + 1
 		if mode == "event" and not stale_event then
@@ -360,7 +391,7 @@ local function report(rt, record)
 	return true
 end
 
-local function process_matches(process, record)
+local function process_matches(rt, process, record, block)
 	local child = process.child
 	if type(child) ~= "table" or type(child.pid) ~= "number" then
 		return false
@@ -371,21 +402,50 @@ local function process_matches(process, record)
 			and (not record.process.path or record.process.path == child.path)
 			and (not record.process.script or record.process.script == child.script)
 	end
-	local foreground = type(process.foreground) == "table" and process.foreground or child
-	local identity = table
-		.concat({
-			child.name or "",
-			child.path or "",
-			child.script or "",
-			foreground.name or "",
-			foreground.path or "",
-			foreground.script or "",
-		}, " ")
-		:lower()
-	local runner = record.transport == "exec"
-		and (child.name == "nvim" or identity:find("orc", 1, true))
-	if not runner and not identity:find(record.kind, 1, true) then
-		return false
+	if record.transport == "exec" then
+		local block_id = block or record.blockId
+		if
+			not record.execHandshake
+			or not block_id
+			or type(child.name) ~= "string"
+			or child.name == ""
+			or type(child.cwd) ~= "string"
+			or uv.fs_realpath(child.cwd) ~= record.path
+		then
+			return false
+		end
+		local file = record_path(rt, record.root, record.task, record.path)
+		local text = rt.read(rt.path(exec_lock(file, record.runId), "ready.json"))
+		if not text then
+			return false
+		end
+		local ok, ready = pcall(rt.decode, text)
+		if
+			not (
+				ok
+				and type(ready) == "table"
+				and ready.runId == record.runId
+				and ready.blockId == block_id
+				and ready.pid == child.pid
+			)
+		then
+			return false
+		end
+	else
+		local foreground = type(process.foreground) == "table" and process.foreground or child
+		local identity = table
+			.concat({
+				child.name or "",
+				child.path or "",
+				child.script or "",
+				foreground.name or "",
+				foreground.path or "",
+				foreground.script or "",
+			}, " ")
+			:lower()
+		if not identity:find(record.kind, 1, true) then
+			return false
+		end
 	end
 	record.process = { pid = child.pid, name = child.name, path = child.path, script = child.script }
 	return true
@@ -424,7 +484,7 @@ local function snapshot(rt, client, record)
 		save(rt, record, "snapshot")
 		return false
 	end
-	local alive = process_matches(process, record)
+	local alive = process_matches(rt, process, record)
 	if type(process.last_exit) == "table" then
 		record.exitCode = process.last_exit.exit_code
 		record.state = process.last_exit.exit_code == 0 and "exited" or "error"
@@ -508,7 +568,7 @@ end
 local function worker_target_args(task, path, ...)
 	local args = { "--path", path, ... }
 	if task:sub(1, 1) == "-" then
-		vim.list_extend(args, { "--", task })
+		util.list_extend(args, { "--", task })
 	else
 		table.insert(args, 1, task)
 	end
@@ -519,9 +579,17 @@ local function worker_target_hint(task, path, ...)
 	return table.concat(worker_target_args(task, quote_path(path), ...), " ")
 end
 
+local function legacy_pending_exec(record)
+	return record.transport == "exec"
+		and not record.blockId
+		and not record.execHandshake
+		and not (record.launchLabel and record.process)
+end
+
 -- Rex-side failures can strand a record; tell the user how to release it locally.
 local function hinted(record, fn, ...)
-	local pending = not record.blockId and record.launchLabel
+	local legacy = legacy_pending_exec(record)
+	local pending = not legacy and not record.blockId and record.launchLabel
 	local ok, value, extra = pcall(fn, ...)
 	if not ok then
 		local recovery = pending
@@ -534,7 +602,8 @@ local function hinted(record, fn, ...)
 				.. recovery
 				.. "run orc pane close "
 				.. target
-				.. " to mark it closed without touching Rex",
+				.. " to mark it closed without touching Rex"
+				.. (legacy and ". Close any remaining Rex pane manually." or ""),
 			0
 		)
 	end
@@ -555,8 +624,8 @@ local function new_run(rt, record)
 	record.validation = nil
 	record.previousReport = record.report or record.previousReport
 	serial = serial + 1
-	record.runId = vim.fn
-		.sha256(record.path .. record.task .. rt.now() .. rt.clock() .. serial .. vim.uv.os_getpid())
+	record.runId = codec
+		.sha256(record.path .. record.task .. rt.now() .. rt.clock() .. serial .. uv.os_getpid())
 		:sub(1, 24)
 	record.report = rt.path(record.path, ".orc", "reports", record.runId .. ".md")
 	record.state, record.acknowledged, record.reportStatus = "unconfirmed", false, nil
@@ -636,7 +705,7 @@ end
 
 local function git(rt, path, ...)
 	local done = rt.exec({ "git", ... }, { cwd = path, env = { GIT_OPTIONAL_LOCKS = "0" } })
-	assert(done.code == 0, "orc pane: git " .. (...) .. " failed: " .. vim.trim(done.stderr))
+	assert(done.code == 0, "orc pane: git " .. (...) .. " failed: " .. util.trim(done.stderr))
 	return done.stdout
 end
 
@@ -650,22 +719,22 @@ local function fingerprint(rt, path)
 		git(rt, path, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--binary", "HEAD")
 	local parts = { head, status, combined, staged }
 	local untracked = { "hash-object", "--" }
-	for _, entry in ipairs(vim.split(status, "\0", { trimempty = true })) do
+	for _, entry in ipairs(util.split(status, "\0", { trimempty = true })) do
 		if entry:sub(1, 3) == "?? " then
 			untracked[#untracked + 1] = entry:sub(4)
 		end
 	end
 	if #untracked > 2 then
-		local checkout = vim.trim(git(rt, path, "rev-parse", "--show-toplevel"))
+		local checkout = util.trim(git(rt, path, "rev-parse", "--show-toplevel"))
 		parts[#parts + 1] = git(rt, checkout, unpack(untracked))
 	end
-	return vim.fn.sha256(table.concat(parts, "\0")), vim.fn.sha256(head .. "\0" .. staged), status
+	return codec.sha256(table.concat(parts, "\0")), codec.sha256(head .. "\0" .. staged), status
 end
 
 local function review_base(rt, record)
-	local branch = vim.trim(git(rt, record.path, "branch", "--show-current"))
-	local base = branch:match("^(.+)%-%-" .. vim.pesc(record.task) .. "$")
-	if base and vim.trim(git(rt, record.path, "rev-list", "--count", base .. "..HEAD")) ~= "0" then
+	local branch = util.trim(git(rt, record.path, "branch", "--show-current"))
+	local base = branch:match("^(.+)%-%-" .. util.pesc(record.task) .. "$")
+	if base and util.trim(git(rt, record.path, "rev-list", "--count", base .. "..HEAD")) ~= "0" then
 		return base
 	end
 end
@@ -698,7 +767,7 @@ local function review_package(rt, record, checkout, status)
 		range,
 		"--"
 	)
-	for _, entry in ipairs(vim.split(status, "\0", { trimempty = true })) do
+	for _, entry in ipairs(util.split(status, "\0", { trimempty = true })) do
 		if entry:sub(1, 3) == "?? " then
 			local name = entry:sub(4)
 			local done = rt.exec({
@@ -715,9 +784,9 @@ local function review_package(rt, record, checkout, status)
 			}, { cwd = checkout })
 			assert(
 				done.code == 0 or (done.code == 1 and done.stdout ~= ""),
-				"orc pane review-begin: cannot diff " .. name .. ": " .. vim.trim(done.stderr)
+				"orc pane review-begin: cannot diff " .. name .. ": " .. util.trim(done.stderr)
 			)
-			sections[#sections + 1] = "=== Untracked " .. vim.inspect(name) .. " ===\n" .. done.stdout
+			sections[#sections + 1] = "=== Untracked " .. codec.encode(name) .. " ===\n" .. done.stdout
 		end
 	end
 	return table.concat(sections, "\n")
@@ -745,7 +814,7 @@ local function independent_review_hint(record)
 end
 
 local function require_new_review_file(file, kind)
-	local _, err, code = vim.uv.fs_lstat(file)
+	local _, err, code = uv.fs_lstat(file)
 	assert(
 		code == "ENOENT",
 		"orc pane review-begin: " .. kind .. " must be a new file: " .. (err or file)
@@ -753,14 +822,14 @@ local function require_new_review_file(file, kind)
 end
 
 local function require_review_location(rt, checkout, file)
-	local parent = vim.fs.dirname(file)
-	local resolved = vim.uv.fs_realpath(parent)
+	local parent = util.fs.dirname(file)
+	local resolved = uv.fs_realpath(parent)
 	while not resolved do
-		parent = vim.fs.dirname(parent)
-		resolved = vim.uv.fs_realpath(parent)
+		parent = util.fs.dirname(parent)
+		resolved = uv.fs_realpath(parent)
 	end
 	local destination = resolved .. file:sub(#parent + 1)
-	if vim.fs.relpath(checkout, destination) then
+	if util.fs.relpath(checkout, destination) then
 		local ignored = rt.exec({ "git", "check-ignore", "-q", "--", destination }, { cwd = checkout })
 		assert(
 			ignored.code == 0,
@@ -771,7 +840,7 @@ end
 
 local function check_review_prompt(rt, path)
 	local file = rt.abspath(path)
-	local stat, stat_error = vim.uv.fs_stat(file)
+	local stat, stat_error = uv.fs_stat(file)
 	local message = "orc pane review-begin: cannot read review prompt " .. file .. ": "
 	assert(stat and stat.type == "file", message .. (stat_error or "expected a regular file"))
 	local text, read_error = rt.read(file)
@@ -784,7 +853,7 @@ local function check_review_prompt(rt, path)
 		"not a defect",
 		"don't treat",
 	}
-	for number, line in ipairs(vim.split(text:lower(), "\n", { plain = true })) do
+	for number, line in ipairs(util.split(text:lower(), "\n", { plain = true })) do
 		for _, phrase in ipairs(phrases) do
 			if line:find(phrase, 1, true) then
 				error(
@@ -801,20 +870,20 @@ local function check_review_prompt(rt, path)
 end
 
 local function write_review_package(rt, file, contents)
-	rt.mkdir(vim.fs.dirname(file))
-	local fd, open_error = vim.uv.fs_open(file, "wx", 384)
+	rt.mkdir(util.fs.dirname(file))
+	local fd, open_error = uv.fs_open(file, "wx", 384)
 	local message = "orc pane review-begin: cannot write package " .. file .. ": "
 	assert(fd, message .. tostring(open_error))
 	local ok, err = pcall(function()
 		local offset = 0
 		while offset < #contents do
-			local written = assert(vim.uv.fs_write(fd, contents:sub(offset + 1), offset))
+			local written = assert(uv.fs_write(fd, contents:sub(offset + 1), offset))
 			assert(written > 0, "file write made no progress")
 			offset = offset + written
 		end
-		assert(vim.uv.fs_fsync(fd))
+		assert(uv.fs_fsync(fd))
 	end)
-	local closed, close_error = vim.uv.fs_close(fd)
+	local closed, close_error = uv.fs_close(fd)
 	if not ok or not closed then
 		rt.remove(file)
 		error(message .. tostring(err or close_error), 0)
@@ -831,8 +900,8 @@ local function review_begin(rt, record, path, prompt)
 	if prompt then
 		check_review_prompt(rt, prompt)
 	end
-	local checkout = vim.trim(git(rt, record.path, "rev-parse", "--show-toplevel"))
-	checkout = vim.uv.fs_realpath(checkout) or checkout
+	local checkout = util.trim(git(rt, record.path, "rev-parse", "--show-toplevel"))
+	checkout = uv.fs_realpath(checkout) or checkout
 	require_review_location(rt, checkout, file)
 	require_review_location(rt, checkout, package)
 	local baseline, staged, status = fingerprint(rt, record.path)
@@ -844,7 +913,7 @@ local function review_begin(rt, record, path, prompt)
 	)
 	require_new_review_file(file, "report")
 	write_review_package(rt, package, contents)
-	local seconds, microseconds = vim.uv.gettimeofday()
+	local seconds, microseconds = uv.gettimeofday()
 	record.reviewPin = {
 		runId = record.runId,
 		report = file,
@@ -878,7 +947,7 @@ local function independent_review(rt, record, path)
 		file == pin.report,
 		"orc pane close: review report differs from the pinned path " .. pin.report
 	)
-	local stat, err = vim.uv.fs_lstat(file)
+	local stat, err = uv.fs_lstat(file)
 	assert(stat, "orc pane close: cannot read review report " .. file .. ": " .. tostring(err))
 	assert(stat.type == "file", "orc pane close: review report must be a regular file")
 	assert(
@@ -947,7 +1016,7 @@ local function launch_block(found, record)
 end
 
 local function process_name_matches(value, expected)
-	return type(value) == "string" and vim.fs.basename(value):lower() == expected
+	return type(value) == "string" and util.fs.basename(value):lower() == expected
 end
 
 local function reconcile_launch(rt, client, record)
@@ -968,15 +1037,15 @@ local function reconcile_launch(rt, client, record)
 	)
 	local process = client.block(record.sessionId, candidate.block_id, "process")
 	local child = type(process.child) == "table" and process.child or {}
-	local expected = record.transport == "exec" and "nvim" or record.kind
-	local matching_name = process_name_matches(child.name, expected)
-		or process_name_matches(child.path, expected)
-		or (record.transport == "tui" and process_name_matches(child.script, expected .. ".js"))
+	local matching_name = record.transport == "exec"
+		or process_name_matches(child.name, record.kind)
+		or process_name_matches(child.path, record.kind)
+		or process_name_matches(child.script, record.kind .. ".js")
 	assert(
 		matching_name
 			and type(child.cwd) == "string"
-			and (vim.uv.fs_realpath(child.cwd) or child.cwd) == record.path
-			and process_matches(process, record),
+			and (uv.fs_realpath(child.cwd) or child.cwd) == record.path
+			and process_matches(rt, process, record, candidate.block_id),
 		"orc pane: pending launch process does not match the worker and checkout"
 	)
 	verify_server(client, record)
@@ -994,7 +1063,7 @@ local function start_result(rt, record, layout)
 	return result(
 		rt,
 		0,
-		vim.tbl_extend("force", {
+		util.tbl_extend("force", {
 			task = record.task,
 			runId = record.runId,
 			status = record.acknowledged and "started" or "unconfirmed",
@@ -1027,7 +1096,7 @@ end
 local function tile(rt, client, record, new_block, window)
 	local ok, layout = pcall(function()
 		local cache = rt.env.XDG_CACHE_HOME or rt.path(assert(rt.env.HOME, "HOME is not set"), ".cache")
-		local file = rt.path(cache, "orc", "rex-layout", vim.fn.sha256(record.sessionId))
+		local file = rt.path(cache, "orc", "rex-layout", codec.sha256(record.sessionId))
 		return with_task_lock(rt, file, function()
 			local grid = require("orc.rex_grid")
 			local anchor = rt.env.REX_BLOCK
@@ -1041,7 +1110,7 @@ local function tile(rt, client, record, new_block, window)
 			end
 			for _, call in ipairs(calls) do
 				local now = os.time()
-				assert(vim.uv.fs_utime(file .. ".lock", now, now))
+				assert(uv.fs_utime(file .. ".lock", now, now))
 				call.arguments.session_id = record.sessionId
 				client.call(call.method, call.arguments, record.sessionId)
 			end
@@ -1077,6 +1146,10 @@ local function start(rt, feature, task, values, file, servers)
 		)
 		local layout
 		hinted(previous, function()
+			assert(
+				not legacy_pending_exec(previous),
+				"orc pane: pending Exec launch predates the readiness handshake"
+			)
 			local client = client_for(rt, previous)
 			local recovered
 			if not previous.blockId and previous.launchLabel then
@@ -1109,13 +1182,15 @@ local function start(rt, feature, task, values, file, servers)
 	assert(rt.read(brief), "orc pane: cannot read brief")
 	if values.precheck then
 		local checked = rt.exec({ "sh", "-c", values.precheck }, { cwd = path })
-		if checked.code ~= 0 then
+		local signal = checked.signal or 0
+		local exit_code = signal ~= 0 and 128 + signal or checked.code
+		if exit_code ~= 0 then
 			local lines =
-				vim.split((checked.stdout .. checked.stderr):gsub("\n$", ""), "\n", { plain = true })
+				util.split((checked.stdout .. checked.stderr):gsub("\n$", ""), "\n", { plain = true })
 			return result(rt, 0, {
 				status = "precheck-failed",
-				exitCode = checked.code,
-				output = table.concat(vim.list_slice(lines, math.max(1, #lines - 39)), "\n"),
+				exitCode = exit_code,
+				output = table.concat(util.list_slice(lines, math.max(1, #lines - 39)), "\n"),
 			})
 		end
 	end
@@ -1149,6 +1224,7 @@ local function start(rt, feature, task, values, file, servers)
 	assert(terminal, "orc pane: local terminal creator unavailable")
 	new_run(rt, record)
 	record.launchLabel = "orc:" .. record.runId .. ":" .. task:sub(1, 99)
+	record.execHandshake = transport == "exec" or nil
 	local launch = require("orc.providers").plan(rt, {
 		kind = kind,
 		role = role,
@@ -1160,6 +1236,9 @@ local function start(rt, feature, task, values, file, servers)
 	})
 	-- Already-installed hook copies still require REX_SESSION, which new Rex no longer exports.
 	launch.env.REX_SESSION = session
+	if record.execHandshake then
+		launch.env.ORC_WORKER_RUN_ID = record.runId
+	end
 	require("orc.worktrees").ignore(rt, path)
 	if values.here and role == "implementer" then
 		assert(rt.env.REX_BLOCK, "orc pane: --here needs REX_BLOCK")
@@ -1176,11 +1255,11 @@ local function start(rt, feature, task, values, file, servers)
 		end
 	end
 	save(rt, record, "new")
-	local command, names = { "env" }, vim.tbl_keys(launch.env)
+	local command, names = { "env" }, util.tbl_keys(launch.env)
 	table.sort(names)
 	for _, name in ipairs(names) do
 		if launch.env[name] == false then
-			vim.list_extend(command, { "-u", name })
+			util.list_extend(command, { "-u", name })
 		end
 	end
 	for _, name in ipairs(names) do
@@ -1189,9 +1268,9 @@ local function start(rt, feature, task, values, file, servers)
 		end
 	end
 	if transport == "exec" then
-		vim.list_extend(command, { rt.path(rt.root, "bin", "orc"), "worker-run", file })
+		util.list_extend(command, { rt.path(rt.root, "bin", "orc"), "worker-run", file })
 	else
-		vim.list_extend(command, launch.argv)
+		util.list_extend(command, launch.argv)
 	end
 	local layout = {
 		block = {
@@ -1274,7 +1353,7 @@ local function follow_up(rt, record, values, review)
 	end
 	local process = client.block(record.sessionId, record.blockId, "process")
 	assert(
-		process_matches(process, record)
+		process_matches(rt, process, record)
 			and input_owner_matches(process, record.nativeOwner, record.kind),
 		"orc pane: worker process changed; refusing terminal input"
 	)
@@ -1306,7 +1385,7 @@ local function follow_up(rt, record, values, review)
 		)
 		client_for(rt, record)
 		local current_process = client.block(record.sessionId, record.blockId, "process")
-		assert(process_matches(current_process, record), "orc pane: process changed after paste")
+		assert(process_matches(rt, current_process, record), "orc pane: process changed after paste")
 		local current_status = client.block(record.sessionId, record.blockId, "program_status")
 		local ready = false
 		for _, entry in ipairs(current_status.records or {}) do
@@ -1368,7 +1447,7 @@ local function review_run(rt, record, values)
 		not (values.text or values.file),
 		"orc pane review: the prompt is generated; --text and --file do not apply"
 	)
-	assert(not values.target or vim.trim(values.target) ~= "", "orc pane review: --target is empty")
+	assert(not values.target or util.trim(values.target) ~= "", "orc pane review: --target is empty")
 	values.skill = values.skill or "ponytail-review"
 	assert(
 		review_skills[values.skill],
@@ -1410,7 +1489,7 @@ local function pause(rt, record)
 	end
 	local process = client.block(record.sessionId, record.blockId, "process")
 	assert(
-		process_matches(process, record)
+		process_matches(rt, process, record)
 			and input_owner_matches(process, record.nativeOwner, record.kind),
 		"orc pane: worker process changed; refusing terminal input"
 	)
@@ -1432,6 +1511,7 @@ local function pause(rt, record)
 end
 
 ---Run the owned Codex exec child from its Rex block; used by the hidden worker-run command.
+---New launches publish their run, block and PID before waiting for the durable Rex block binding.
 ---Runner metadata shares the hook/snapshot state lock and cannot update a different run.
 ---@param rt orc.Runtime
 ---@param file string Absolute durable worker record path.
@@ -1448,44 +1528,65 @@ function M.worker_run(rt, file)
 			and rt.env.ORC_WORKER_FILE == file,
 		"orc worker: record path mismatch"
 	)
-	local deadline = launch_deadline(rt, record)
-	while not record.blockId and record.state ~= "closed" and rt.clock() < deadline do
-		rt.sleep(25)
-		record = assert(read_record(rt, file), "orc worker: missing record")
-		assert(record.runId == run_id, "orc worker: current run changed during launch")
-	end
+	local block, pid = rt.env.REX_BLOCK, uv.os_getpid()
 	assert(
-		record.state ~= "closed"
-			and type(record.blockId) == "string"
-			and session_matches(rt, record)
-			and rt.env.REX_BLOCK == record.blockId,
+		session_matches(rt, record)
+			and block
+			and block ~= ""
+			and (not record.blockId or record.blockId == block),
 		"orc worker: Rex block identity mismatch"
 	)
-	local launch = require("orc.providers").plan(rt, {
-		kind = record.kind,
-		role = record.role,
-		cwd = record.path,
-		transport = "exec",
-		mcp = record.mcp,
-		workerFile = file,
-		prompt = prompt_text(rt, record, "Your brief: " .. record.brief .. "."),
-	})
-	local lock = file .. "." .. run_id .. ".exec.lock"
+	if record.execHandshake or rt.env.ORC_WORKER_RUN_ID then
+		assert(rt.env.ORC_WORKER_RUN_ID == run_id, "orc worker: launch run identity mismatch")
+		assert(uv.fs_realpath(rt.cwd) == record.path, "orc worker: launch checkout mismatch")
+	end
+	local deadline = launch_deadline(rt, record)
+	local lock = exec_lock(file, run_id)
 	assert(rt.mkdir_lock(lock), "orc worker: exec runner already active")
-	local ok, response = pcall(
-		require("orc.exec_worker").run,
-		rt,
-		launch,
-		rt.path(record.path, ".orc", "runs", record.runId .. ".jsonl"),
-		function(fields)
-			local latest = assert(read_record(rt, file), "orc worker: missing record")
-			assert(latest.runId == record.runId, "orc worker: current run changed")
-			for name, value in pairs(fields) do
-				latest[name] = value
-			end
-			save(rt, latest, "exec")
+	local ok, response = pcall(function()
+		record = assert(read_record(rt, file), "orc worker: missing record")
+		assert(record.runId == run_id, "orc worker: current run changed during launch")
+		assert(not record.execFinished, "orc worker: expected an unfinished exec worker")
+		assert(
+			record.state ~= "closed" and (not record.blockId or record.blockId == block),
+			"orc worker: Rex block identity mismatch"
+		)
+		if record.execHandshake then
+			---@type {runId:string,blockId:string,pid:integer}
+			local readiness = { runId = run_id, blockId = block, pid = pid }
+			rt.write(rt.path(lock, "ready.json"), rt.encode(readiness))
 		end
-	)
+		while not record.blockId and record.state ~= "closed" and rt.clock() < deadline do
+			rt.sleep(25)
+			record = assert(read_record(rt, file), "orc worker: missing record")
+			assert(record.runId == run_id, "orc worker: current run changed during launch")
+		end
+		assert(
+			record.state ~= "closed" and record.blockId == block,
+			"orc worker: Rex block identity mismatch"
+		)
+		assert(
+			not record.execHandshake or not record.process or record.process.pid == pid,
+			"orc worker: Rex child PID mismatch"
+		)
+		local launch = require("orc.providers").plan(rt, {
+			kind = record.kind,
+			role = record.role,
+			cwd = record.path,
+			transport = "exec",
+			mcp = record.mcp,
+			workerFile = file,
+			prompt = prompt_text(rt, record, "Your brief: " .. record.brief .. "."),
+		})
+		return require("orc.exec_worker").run(
+			rt,
+			launch,
+			rt.path(record.path, ".orc", "runs", run_id .. ".jsonl"),
+			function(fields)
+				save(rt, record, "exec", fields)
+			end
+		)
+	end)
 	rt.remove(lock)
 	assert(ok, response)
 	return response
@@ -1519,12 +1620,19 @@ local function wait_for(rt, record, timeout, until_report)
 	local client = client_for(rt, record)
 	local changed, connected = true, false
 	local stream, generation = nil, 0
-	local function connect()
+	local function close_stream()
 		generation = generation + 1
-		local current = generation
 		if stream then
 			stream.stop()
+			while stream.running() do
+				rt.sleep(10)
+			end
+			stream = nil
 		end
+	end
+	local function connect()
+		local current = generation
+		changed, connected = true, true
 		stream = client.watch(record.sessionId, function()
 			if generation == current then
 				changed = true
@@ -1535,7 +1643,6 @@ local function wait_for(rt, record, timeout, until_report)
 				changed = true
 			end
 		end)
-		connected = true
 	end
 	local started = rt.clock()
 	local deadline = started + timeout
@@ -1565,21 +1672,34 @@ local function wait_for(rt, record, timeout, until_report)
 					evidence = false,
 				}
 			end
-			if changed or not connected or rt.clock() - last_snapshot >= 5000 then
+			local terminal_state = record.transport == "exec"
+				and record.execFinished
+				and exec_terminal_state(record)
+			if terminal_state or changed or not connected or rt.clock() - last_snapshot >= 5000 then
 				changed = false
-				client_for(rt, record)
-				local evidence = snapshot(rt, client, record)
+				local evidence
+				if terminal_state then
+					record.state = terminal_state
+					evidence = report(rt, record)
+				else
+					client_for(rt, record)
+					evidence = snapshot(rt, client, record)
+				end
 				last_snapshot = rt.clock()
 				if record.state == "turn-ended-no-report" then
 					ended_since = ended_since or last_snapshot
 				else
 					ended_since = nil
 				end
+				---@type uv.fs_stat.result|false|nil
 				local transcript_stat = (record.transport == nil or record.transport == "tui")
 					and record.hookState == "working"
 					and record.transcript
-					and vim.fn.filereadable(record.transcript) == 1
-					and vim.uv.fs_stat(record.transcript)
+					and uv.fs_access(record.transcript, "R")
+					and uv.fs_stat(record.transcript)
+				if transcript_stat and transcript_stat.type ~= "file" then
+					transcript_stat = nil
+				end
 				if record.runId ~= run.runId then
 					changed = true -- replaced during this snapshot; the next pass follows it
 				elseif
@@ -1590,7 +1710,11 @@ local function wait_for(rt, record, timeout, until_report)
 					or record.state == "error"
 					or record.state == "rate-limited"
 					or record.state == "exited"
-					or (evidence and (record.state == "idle" or record.state == "done"))
+					or (
+						record.transport ~= "exec"
+						and evidence
+						and (record.state == "idle" or record.state == "done")
+					)
 				then
 					local answer = {
 						task = record.task,
@@ -1640,7 +1764,7 @@ local function wait_for(rt, record, timeout, until_report)
 						answer.next = "after accepting the report: orc pane close " .. target
 					end
 					if next_command then
-						answer.nextArgv = vim.list_extend(
+						answer.nextArgv = util.list_extend(
 							{ "orc", "pane", next_command },
 							worker_target_args(record.task, record.path)
 						)
@@ -1681,9 +1805,6 @@ local function wait_for(rt, record, timeout, until_report)
 							.. ", record why in the task log, then review and validate the diff yourself or restart the same brief",
 					}
 				end
-				if not connected then
-					connect()
-				end
 			end
 			if record.queued and record.nativeState ~= "idle" and record.nativeState ~= "done" then
 				started = rt.clock() -- a queued prompt needs evidence that the running turn ended
@@ -1702,10 +1823,18 @@ local function wait_for(rt, record, timeout, until_report)
 					hint = UNACKNOWLEDGED_HINT,
 				}
 			end
-			if rt.clock() >= deadline then
-				break
+			local reconnected = false
+			if not connected and rt.clock() < deadline then
+				close_stream()
+				if rt.clock() < deadline then
+					connect()
+					reconnected = connected
+				end
 			end
-			rt.sleep(math.min(250, deadline - rt.clock()))
+			local remaining = deadline - rt.clock()
+			if not reconnected and remaining > 0 then
+				rt.sleep(math.min(250, remaining))
+			end
 		until rt.clock() >= deadline
 		return {
 			task = record.task,
@@ -1716,10 +1845,7 @@ local function wait_for(rt, record, timeout, until_report)
 			hint = not record.acknowledged and UNACKNOWLEDGED_HINT or nil,
 		}
 	end)
-	if stream then
-		generation = generation + 1
-		stream.stop()
-	end
+	close_stream()
 	if not ok then
 		error(answer, 0)
 	end
@@ -1816,7 +1942,7 @@ local function close_owned(rt, record, authorize, validated)
 	local process = client.block(record.sessionId, record.blockId, "process")
 	local exited = type(process.last_exit) == "table"
 	assert(
-		(exited and type(process.child) ~= "table") or process_matches(process, record),
+		(exited and type(process.child) ~= "table") or process_matches(rt, process, record),
 		"orc pane: process changed; refusing to close block"
 	)
 	verify_server(client, record)
@@ -1863,13 +1989,13 @@ local function validate(rt, record, check)
 	local run, revision, baseline = record.runId, record.eventRevision, fingerprint(rt, record.path)
 	local checked = rt.exec({ "sh", "-c", check }, { cwd = record.path })
 	local output =
-		vim.split((checked.stdout .. checked.stderr):gsub("\n$", ""), "\n", { plain = true })
+		util.split((checked.stdout .. checked.stderr):gsub("\n$", ""), "\n", { plain = true })
 	local answer = {
 		status = "validation-failed",
 		task = record.task,
 		runId = run,
 		exitCode = checked.code,
-		output = table.concat(vim.list_slice(output, math.max(1, #output - 39)), "\n"),
+		output = table.concat(util.list_slice(output, math.max(1, #output - 39)), "\n"),
 	}
 	if checked.code ~= 0 or checked.signal ~= 0 then
 		return result(rt, 1, answer)
@@ -1967,7 +2093,7 @@ local function close(rt, record, force, no_review, review, validated)
 	return result(
 		rt,
 		0,
-		vim.tbl_extend("force", {
+		util.tbl_extend("force", {
 			status = "closed",
 			task = record.task,
 			pane = record.blockId or rt.null,
@@ -2134,7 +2260,7 @@ end
 function M.run(rt, argv)
 	local ok, response = xpcall(function()
 		local command = argv[1]
-		local values, pos = require("orc.args").parse(vim.list_slice(argv, 2), {
+		local values, pos = require("orc.args").parse(util.list_slice(argv, 2), {
 			path = "string",
 			brief = "string",
 			kind = "string",
@@ -2166,7 +2292,7 @@ function M.run(rt, argv)
 		)
 		local check = values.check
 		assert(
-			(command == "validate" and type(check) == "string" and vim.trim(check) ~= "")
+			(command == "validate" and type(check) == "string" and util.trim(check) ~= "")
 				or (command ~= "validate" and not check),
 			"orc pane validate: supply --check <command>"
 		)
@@ -2220,22 +2346,22 @@ function M.run(rt, argv)
 		local servers
 		if mcp then
 			local names = {}
-			for _, name in ipairs(vim.split(mcp, ",", { trimempty = true })) do
-				name = vim.trim(name)
+			for _, name in ipairs(util.split(mcp, ",", { trimempty = true })) do
+				name = util.trim(name)
 				-- Claude allows display names such as "Framelink MCP for Figma".
 				assert(name:match("^[%w_.:-][%w_.: -]*$"), "orc pane: invalid MCP server name " .. name)
 				names[name] = true
 			end
-			servers = vim.tbl_keys(names)
+			servers = util.tbl_keys(names)
 			table.sort(servers)
 		end
 		local raw_path = values.path --[[@as string?]]
 		assert(raw_path and raw_path ~= "", "orc pane: --path is required")
 		local path = rt.abspath(raw_path)
-		path = vim.uv.fs_realpath(path) or path
+		path = uv.fs_realpath(path) or path
 		values.path = path
 		if command == "prune" then
-			assert(#pos == 0 and vim.tbl_count(values) == 1, "usage: orc pane prune --path <dir>")
+			assert(#pos == 0 and util.tbl_count(values) == 1, "usage: orc pane prune --path <dir>")
 			return prune(rt, path)
 		end
 		local task = command == "start" and pos[2] or pos[1]
@@ -2249,7 +2375,7 @@ function M.run(rt, argv)
 			local checkout =
 				assert(require("orc.worktrees").checkout(rt, path), "orc pane: not a git checkout")
 			assert(
-				values["allow-subdir"] or path == (vim.uv.fs_realpath(checkout) or checkout),
+				values["allow-subdir"] or path == (uv.fs_realpath(checkout) or checkout),
 				"orc pane: --path must be checkout toplevel "
 					.. checkout
 					.. "; use --allow-subdir to override"
@@ -2278,7 +2404,7 @@ function M.run(rt, argv)
 				return review_run(rt, record, values)
 			elseif command == "review-begin" then
 				assert(
-					vim.tbl_count(values) == (values.prompt and 3 or 2) and values.review,
+					util.tbl_count(values) == (values.prompt and 3 or 2) and values.review,
 					"usage: orc pane review-begin <task> --path <dir> --review <new-file> [--prompt <file>]"
 				)
 				return review_begin(rt, record, values.review, values.prompt)

@@ -1,14 +1,15 @@
 # Lua benchmark series: cron, JSON Schema subset and expressions
 
 Each independent `src/<name>.lua` returns the documented module table.
-Use Lua 5.1 and Neovim built-ins, without dependencies or shared implementation.
+Use Lua 5.1 on LuaJIT. Candidate modules may use Orc's JSON shape helpers.
+Implement each module independently.
 Write own tests in `test/*_spec.lua`; each file returns `function(t)` using
-`t.test`, `t.eq` and `t.error(kind,fn)`. Run `nvim --clean -l test/run.lua`.
+`t.test`, `t.eq` and `t.error(kind,fn)`. Run `luajit test/run.lua`.
 
 Errors are tables `{ kind, message, position? }` with nonempty messages.
 Use TypeError, SyntaxError, RangeError or ReferenceError as specified.
-JSON null is `vim.NIL`, arrays are list tables, and empty objects are
-`vim.empty_dict()`. This is a fresh Lua benchmark series with its own baseline.
+JSON null is `require("orc.codec").null`, arrays are list tables, and empty objects are
+`require("orc.codec").empty_object()`. This is a fresh Lua benchmark series with its own baseline.
 
 ## cron.lua
 
@@ -30,7 +31,7 @@ Out-of-bound values, reversed ranges and zero steps raise RangeError.
 `next(text, from)` accepts finite Unix epoch milliseconds and returns the earliest
 matching whole UTC minute strictly afterward. If both day fields are not exactly
 `*`, match day-of-month OR day-of-week; otherwise require both.
-Return `vim.NIL` if no match occurs within eight years, including impossible dates
+Return `codec.null` if no match occurs within eight years, including impossible dates
 such as February 30, in well under a second. Skip whole days rather than scan every
 minute. Invalid `from` raises TypeError. The starting timestamp must be within
 UTC years 0001–9991 so the eight-year horizon remains representable; other finite
