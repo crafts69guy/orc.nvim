@@ -40,6 +40,7 @@ this table in step with the directory.
 | `hooks.lua` | `orc hook`: session context, command guard, worker events, handback | `core_spec`, `context_spec` |
 | `providers.lua` | Harness launch plan: argv, scrubbed environment, role sandbox, MCP mode | `providers_spec` |
 | `workers.lua` | `orc pane`: worker lifecycle from start to close, and `worker-run` | `workers_spec` |
+| `workers/launch.lua` | Worker launch, prompts, follow-ups, pause, and Exec runner lifecycle | `workers_spec`, `exec_worker_standalone` |
 | `workers/pane.lua` | Rex pane identity, observation, launch reconciliation, grid layout, and owned close | `workers_spec` |
 | `workers/records.lua` | Durable worker records, locks, run IDs, and checkout ownership | `workers_spec` |
 | `workers/response.lua` | Worker JSON envelopes, target arguments, and command hints | `workers_spec` |
