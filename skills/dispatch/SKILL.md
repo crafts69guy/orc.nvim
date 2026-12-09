@@ -49,8 +49,10 @@ writers in one checkout. Use the harness's native subagents normally; use
    as `unproven`. Drop what does not reproduce and log it as a `Ruling:` line.
    Run a safe, bounded check for `unproven` findings when cheap. Merge surviving
    findings into one follow-up for the same implementer.
-6. Close the accepted task's owned worker pane, then merge tasks one at a time:
+6. Close the accepted task's owned worker pane, then merge tasks one at a time
+   into the dedicated local session branch when local checkpointing is permitted:
    `orc wt merge <base> <task> --message "feat: concrete behavior"`.
+   Start dependent worktrees from the updated base after the checkpoint lands.
    A successful merge removes the task checkout, so `orc pane close` no longer
    resolves it. A conflict retains the checkout; the orchestrator resolves it.
    A `merged` result with a `warning` already landed: clean up the named leftover,

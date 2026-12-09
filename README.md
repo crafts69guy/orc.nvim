@@ -95,8 +95,11 @@ and resume from the plan and log; use `/compact <focus>` mid-task.
 Fresh orchestrator context from the Codex launcher or the SessionStart hook
 includes the startup routing rule and its provenance. On a fresh Codex launch,
 the hook skips equivalent guidance already supplied by the launcher. Make small,
-low-risk edits directly and finish after inspecting the diff and running the
-targeted checks. Reassess the route when the change crosses a risky boundary.
+low-risk edits directly, inspect the diff, and run the targeted checks. The
+orchestrator may commit those edits in its current dedicated local session
+worktree after verifying the staged diff and passing the required commit gates,
+subject to user and repository approval requirements. Reassess the route when
+the change crosses a risky boundary.
 Before delegating, read the absolute workflow guide path in the session context.
 The guide comes from the same Orc runtime and loads on demand.
 

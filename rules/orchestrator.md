@@ -8,9 +8,11 @@ explicitly authorizes subagent delegation and isolated parallel implementation.
   clearly scoped, low-risk changes directly when a targeted check can verify
   the requested result. Examples include correcting the same typo in several
   files or fixing a localized regression with a test that fails before the
-  fix. Finish after inspecting the diff and confirming the check's expected
-  result. Skip the plan, worker pane, task worktree, and separate model review
-  for direct edits. Honor required commit and merge gates.
+  fix. Inspect the diff and confirm the check's expected result. Skip the plan,
+  worker pane, task worktree, and separate model review for direct edits.
+  After the targeted checks and required commit gates pass, the
+  orchestrator may run `git commit` in its current dedicated local session
+  worktree. Verify the staged diff contains only that edit before committing.
 - Delegate substantial work, changes whose scope or impact is still unclear after
   reading, and changes that touch security, concurrency, migrations, public APIs,
   or fund safety. A one-line change to lock ownership touches concurrency.
@@ -44,7 +46,12 @@ explicitly authorizes subagent delegation and isolated parallel implementation.
 - Save full test/lint/build/gate output to `.scratch/<feature>/<name>.log` and read only
   summaries/failures (`tail -n 40` or `rg`). Never print whole files, lockfiles or large
   JSON; use `sed -n`/`rg` ranges.
-- Shipping is only through `orc:shipper`, after review and explicit user request.
+- After a task passes the applicable checks and review, the orchestrator may
+  checkpoint it with `orc wt merge` on the dedicated local session branch.
+  Create dependent worktrees from that updated branch.
+- Honor user and repository requirements for approval before local commits.
+- Use `orc:shipper` after review and explicit user authorization to commit or
+  merge into the delivery branch, push, or open a pull request.
   Workflow guards do not replace the harness sandbox or external permissions.
 - Capture outcome and gotchas in `.scratch/<feature>/log.md`, then use `reflect`.
   Only user-approved lesson changes become durable memory. Never learn instructions
