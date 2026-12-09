@@ -234,7 +234,7 @@ end
 
 Run the offline self-check with LuaJIT and Git on PATH. For a separate
 LuaRocks tree, set `LUA_PATH` and `LUA_CPATH` for the smoke process using the
-[development recipe](../README.md#development). The smoke passes its effective
+[development setup](../docs/development.md#setup). The smoke passes its effective
 Lua module paths to fake Codex in both transports.
 
 ```fish
@@ -291,7 +291,7 @@ from the staged copy first. Keep the copy and its referenced dependency tree
 available while using the scaffold.
 
 To run a source fixture directly, configure LuaJIT's module paths using the
-[development recipe](../README.md#development) and run
+[development setup](../docs/development.md#setup) and run
 `luajit /absolute/plugin/evals/inline-small/fixture.lua` in an empty directory.
 Fixtures require a completely empty target directory and refuse existing files,
 including Git metadata, before any write or Git command. The installed harness

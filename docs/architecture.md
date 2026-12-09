@@ -23,6 +23,42 @@ Execution levels select Single (`default`), Cascade (`high`) or Critique (`max`)
 in the injected context. Worker records store the launch level. Claude
 `high`/`max` share model routing while Codex uses native model selection.
 
+## Modules
+
+`bin/orc` builds a runtime and calls `orc.cli`; every module under `lua/orc/`
+takes that runtime adapter, so tests swap in fakes. `test/docs_spec.lua` keeps
+this table in step with the directory.
+
+| Module | Job | Main tests |
+|---|---|---|
+| `cli.lua` | `orc` usage and command dispatch; launches Claude or Codex; `orc update` | `core_spec` |
+| `args.lua` | Flag parsing for subcommands | `args_spec` |
+| `runtime.lua` | Runtime adapter: filesystem, environment, processes, JSON | `runtime_spec` |
+| `process.lua` | libuv process driver: capture, stream, timeout, `execve` replace | `process_standalone` |
+| `util.lua` | Path, filesystem, string and table helpers | `util_spec` |
+| `codec.lua` | JSON, base64 and SHA-256 | `codec_spec` |
+| `hooks.lua` | `orc hook`: session context, command guard, worker events, handback | `core_spec`, `context_spec` |
+| `providers.lua` | Harness launch plan: argv, scrubbed environment, role sandbox, MCP mode | `providers_spec` |
+| `workers.lua` | `orc pane`: worker lifecycle from start to close, and `worker-run` | `workers_spec` |
+| `exec_worker.lua` | Codex `exec --json` runner behind `--transport exec` | `exec_worker_spec` |
+| `rex.lua` | Rex CLI discovery and session/block identity | `workers_spec` |
+| `rex_grid.lua` | Worker pane grid layout | `rex_grid_spec` |
+| `review_delta.lua` | Checkout snapshots and reviewed-tree comparison, comment-only deltas | `review_delta_spec` |
+| `worktrees.lua` | `orc wt`: sessions, task worktrees, merge and apply; main checkout root | `core_spec` |
+| `status.lua` | `orc status`: features, tasks, worker records, merge records | `core_spec` |
+| `gate.lua` | `orc gate`: machine-wide validation lock, log tee, timing | `gate_spec` |
+| `doctor.lua` | `orc doctor`: launcher, harness and hook-trust prerequisites | `core_spec` |
+| `context.lua` | `orc context`: audit of instructions, skills and agents each harness loads | `integrations_spec` |
+| `diagnose.lua` | `orc diagnose`: per-feature runs, tokens and stumbles from records and transcripts | `diagnose_spec` |
+| `lessons.lua` | Parse and select approved lessons from `.orc/lessons.md` | `core_spec` |
+| `generator.lua` | Render `agents/*.md` into `codex/agents/*.toml` | `core_spec` |
+| `completion.lua` | Fish completions | `core_spec` |
+| `eval.lua` | `orc eval`: plugin copy, case scaffolds, paid runs and benchmarks | `evals_spec` |
+| `micro.lua` | `orc eval micro`: wording micro-tests | `micro_spec` |
+| `inkdrop.lua` | `orc inkdrop`: managed-note sync over the local REST server | `integrations_spec` |
+| `inkdrop_mcp.lua` | Shared Inkdrop MCP paths, credentials and health checks | `inkdrop_mcp_spec` |
+| `inkdrop_service.lua` | `orc inkdrop-mcp`: LaunchAgent install, migration and rollback | `inkdrop_service_spec` |
+
 ## Runtime
 
 The LuaJIT runtime uses `luv` for filesystem and process support, `orc.util`

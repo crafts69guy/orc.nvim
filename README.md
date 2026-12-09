@@ -370,63 +370,18 @@ opt-in LaunchAgent shared by Claude, Codex and Rex workers, see
 
 ## Development
 
-Build the pinned coverage grammar once per checkout, using the
-[coverage parser setup](docs/coverage.md#parser-setup). Direct LuaJIT scripts such
-as the eval tools use LuaJIT's standard module search paths. For rocks installed
-in a separate tree, export absolute paths before running the checks below.
+Setup, validation, tests and release for contributors are in the
+[development guide](docs/development.md).
 
-```fish
-set orc_rocks "$HOME/.local/share/orc/rocks"
-set -gx LUA_PATH "$orc_rocks/share/lua/5.1/?.lua;$orc_rocks/share/lua/5.1/?/init.lua;;"
-set -gx LUA_CPATH "$orc_rocks/lib/lua/5.1/?.so;;"
-```
-
-```fish
-luajit test/run.lua
-luajit test/run.lua --coverage
-luajit scripts/gen-agents.lua --check
-luajit evals/rex-smoke.lua --self-check
-luajit evals/rex-smoke.lua --self-check --transport tui
-stylua --check lua test scripts bin/orc evals
-sh -c '
-lua_ls_dir=$(mktemp -d "${TMPDIR:-/tmp}/orc-luals.XXXXXX") &&
-trap "rm -rf -- \"\$lua_ls_dir\"" EXIT &&
-lua-language-server --check . --checklevel=Warning \
-  --metapath="$lua_ls_dir/meta" --logpath="$lua_ls_dir/log"
-'
-```
-
-Develop in a separate checkout and keep the plugin marketplaces on the
-`~/.local/share/orc.nvim` clone. Claude and Codex copy the whole marketplace
-folder into their plugin cache, untracked `.scratch`, `.orc` and `.worktrees`
-included. Release by pushing the tag, then run `orc update`.
-
-Tests use fake process/network adapters and temporary repositories; they never
-call a model or need a Rex server. Coverage has separate 90% floors for lines,
-branches and functions ([definitions](docs/coverage.md)). They catch untested
-modules; they are not a target.
-
-Paid evaluations are separate: `orc eval` enforces a model cost cap
-(`ORC_EVAL_MAX_COST`, default 5 USD).
-
-### Worktrunk project hooks
+## Worktrunk project hooks
 
 Use project hooks in `.config/wt.toml` as the deterministic gate before agent
-review. For this project's validation, the recommended configuration is:
+review. A project configuration looks like this; orc.nvim's own gate is in
+[`.config/wt.toml`](.config/wt.toml).
 
 ```toml
 [pre-merge]
-validate = '''
-orc gate --label orc-pre-merge -- sh -c '
-luajit test/run.lua --coverage &&
-luajit scripts/gen-agents.lua --check &&
-stylua --check lua test scripts bin/orc evals &&
-lua_ls_dir=$(mktemp -d "${TMPDIR:-/tmp}/orc-luals.XXXXXX") &&
-trap "rm -rf -- \"\$lua_ls_dir\"" EXIT &&
-lua-language-server --check . --checklevel=Warning \
-  --metapath="$lua_ls_dir/meta" --logpath="$lua_ls_dir/log"
-'
-'''
+validate = "orc gate --label pre-merge -- <full validation command>"
 
 [pre-start]
 copy = "wt step copy-ignored"
@@ -453,8 +408,6 @@ Verified with Worktrunk v0.81.0 (`wt --help`, `wt hook --help`,
 `wt step copy-ignored --help`) and the official
 [hook](https://worktrunk.dev/hook/) and
 [copy-ignored](https://worktrunk.dev/step/#wt-step-copy-ignored) documentation.
-
-See also [cutover](docs/cutover.md) for migrating from the earlier Orchestra plugin.
 
 ## License
 

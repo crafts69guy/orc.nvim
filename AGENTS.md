@@ -1,26 +1,41 @@
 # orc.nvim
 
-Standalone Lua 5.1 implementation on LuaJIT 2.1 with Rex integration. All owned runtime code
-is Lua; there is no Node/JavaScript or legacy orc runtime bridge. The optional
-shared Inkdrop service uses pinned external proxy/backend dependencies.
-No Herdr or semantic-index integration.
+Standalone Lua 5.1 implementation on LuaJIT 2.1 with Rex integration, shipped as
+a Claude Code and Codex plugin. All owned runtime code is Lua; there is no
+Node/JavaScript or legacy orc runtime bridge. The optional shared Inkdrop service
+uses pinned external proxy/backend dependencies. No Herdr or semantic-index
+integration.
 
-Use apply_patch for edits. Run shell commands with shell="fish" on macOS.
-Do not overwrite user changes. Documentation and exported Lua interfaces need
-LuaLS annotations. Markdown is canonical for roles, rules and skills.
+## Rules
 
-This rewrite explicitly uses implementer subagents in isolated git worktrees.
-Follow .scratch/standalone-lua/plan.md and your assigned ownership. Do not edit
-another task's files. Do not publish, push, or create a remote repository.
+- Codex: use apply_patch for edits and run shell commands with shell="fish" on macOS.
+- Do not overwrite user changes. Work only in your assigned ownership; do not
+  edit another task's files. Do not publish, push, or create a remote repository.
+- Documentation and exported Lua interfaces need LuaLS annotations.
+- Markdown is canonical for roles, rules and skills.
+- Before finishing, run the checks for your tier in
+  [development](docs/development.md#validation).
 
-Validation: `luajit test/run.lua`, `stylua --check lua test scripts bin/orc evals`,
-and the whole-tree `lua-language-server --check . --checklevel=Warning` command in
-[README Development](README.md#development).
-Coverage must report lines, branches and functions separately, each >=90%.
-The floor catches untested modules; it is not a target. Do not add tests only to
-raise coverage; follow skills/test-discipline/SKILL.md. Never replace missing
-coverage with estimates or exclude production modules.
-Tests must validate behavior, including errors and recovery, using fake adapters
-and temporary repositories. Paid model evals are separate from ordinary checks.
-Pass deliberately wrong-typed values to production code only through `Test.invalid`,
-so every place that bypasses LuaLS type checks is searchable.
+## Where to go
+
+| Task | Read |
+|---|---|
+| Find the module for a behavior | [architecture](docs/architecture.md#modules) |
+| Set up, validate, test, release | [development](docs/development.md) |
+| What else a change must touch | [change impact](docs/development.md#change-impact) |
+| Worker roles | `agents/*.md` (source of the generated `codex/agents/*.toml`) |
+| Orchestrator and delegation rules | `rules/orchestrator.md`, `rules/delegated-workflow.md` |
+| Skills | `skills/<name>/SKILL.md` |
+| Harness hooks | `hooks/hooks.json`, then `lua/orc/hooks.lua` |
+| Paid evals and benchmarks | [evals](evals/README.md) |
+| Rex, Inkdrop, runtime dependencies, coverage | `docs/rex-integration.md`, `docs/shared-inkdrop.md`, `docs/runtime-dependencies.md`, `docs/coverage.md` |
+| User-facing commands and behavior | [README](README.md) |
+
+## Layout
+
+Plugin loaders and installed caches resolve `agents/`, `skills/`, `hooks/`,
+`rules/`, `bin/`, `codex/`, `.claude-plugin/` and `.codex-plugin/` from the
+repository root, so these paths are fixed. For the same reason there is no
+`CONTEXT.md` in `agents/` or `skills/`: every Markdown file in `agents/` loads as
+an agent. Folder contracts for code live in
+[development](docs/development.md) instead.
