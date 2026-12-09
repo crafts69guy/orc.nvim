@@ -45,6 +45,7 @@ this table in step with the directory.
 | `workers/records.lua` | Durable worker records, locks, run IDs, and checkout ownership | `workers_spec` |
 | `workers/response.lua` | Worker JSON envelopes, target arguments, and command hints | `workers_spec` |
 | `workers/review.lua` | Git fingerprints, review packages, pins, and evidence matching | `workers_spec` |
+| `workers/wait.lua` | Worker wait deadlines, Rex event stream lifecycle, and run replacement | `workers_spec` |
 | `exec_worker.lua` | Codex `exec --json` runner behind `--transport exec` | `exec_worker_spec` |
 | `rex.lua` | Rex CLI discovery and session/block identity | `workers_spec` |
 | `rex_grid.lua` | Worker pane grid layout | `rex_grid_spec` |
