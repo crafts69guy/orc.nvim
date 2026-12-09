@@ -1,47 +1,14 @@
-local codec = require("orc.codec")
 local util = require("orc.util")
 local uv = require("luv")
 local M = {}
+local pane = require("orc.workers.pane")
 local records = require("orc.workers.records")
 local response = require("orc.workers.response")
 local review_delta = require("orc.review_delta")
 local review_evidence = require("orc.workers.review")
 local statuses = { done = true, partial = true, ["needs-context"] = true, blocked = true }
-local TERMINAL_CREATOR = "com.superlogical.terminal"
-local TERMINAL_FLAVOR = TERMINAL_CREATOR .. ".shell"
 
 M.owns_checkout = records.owns_checkout
-
-local function local_block(client, record, block)
-	local listed = client.call("session.list_blocks", {}, record.sessionId)
-	for _, found in ipairs(listed.blocks or {}) do
-		if found.block_id == block then
-			assert(
-				found.host_id == record.hostId,
-				"orc pane: block is remote; local worktrees are unavailable"
-			)
-			return found
-		end
-	end
-	error("orc pane: owned block is missing", 0)
-end
-
-local function verify_server(client, record)
-	local identity = client.identity()
-	assert(
-		identity.host_id == record.hostId and identity.instance_id == record.instanceId,
-		"orc pane: Rex server identity changed; refusing stale block"
-	)
-end
-
-local function client_for(rt, record)
-	local client = require("orc.rex").new(rt)
-	verify_server(client, record)
-	if record.blockId then
-		local_block(client, record, record.blockId)
-	end
-	return client
-end
 
 ---Parse the final-report fields shared by hooks, status and worker delivery.
 ---Labels may be bulleted, headed or wrapped in markdown emphasis.
@@ -103,173 +70,6 @@ local function report(rt, record)
 	end
 	record.reportStatus = parsed.status
 	return true
-end
-
-local function process_matches(rt, process, record, block)
-	local child = process.child
-	if type(child) ~= "table" or type(child.pid) ~= "number" then
-		return false
-	end
-	if record.process then
-		return record.process.pid == child.pid
-			and record.process.name == child.name
-			and (not record.process.path or record.process.path == child.path)
-			and (not record.process.script or record.process.script == child.script)
-	end
-	if record.transport == "exec" then
-		local block_id = block or record.blockId
-		if
-			not record.execHandshake
-			or not block_id
-			or type(child.name) ~= "string"
-			or child.name == ""
-			or type(child.cwd) ~= "string"
-			or uv.fs_realpath(child.cwd) ~= record.path
-		then
-			return false
-		end
-		local file = records.record_path(rt, record.root, record.task, record.path)
-		local text = rt.read(rt.path(records.exec_lock(file, record.runId), "ready.json"))
-		if not text then
-			return false
-		end
-		local ok, ready = pcall(rt.decode, text)
-		if
-			not (
-				ok
-				and type(ready) == "table"
-				and ready.runId == record.runId
-				and ready.blockId == block_id
-				and ready.pid == child.pid
-			)
-		then
-			return false
-		end
-	else
-		local foreground = type(process.foreground) == "table" and process.foreground or child
-		local identity = table
-			.concat({
-				child.name or "",
-				child.path or "",
-				child.script or "",
-				foreground.name or "",
-				foreground.path or "",
-				foreground.script or "",
-			}, " ")
-			:lower()
-		if not identity:find(record.kind, 1, true) then
-			return false
-		end
-	end
-	record.process = { pid = child.pid, name = child.name, path = child.path, script = child.script }
-	return true
-end
-
-local function input_owner_matches(process, owner, kind)
-	local foreground = process.foreground
-	if type(foreground) ~= "table" or type(owner) ~= "table" then
-		return false
-	end
-	if
-		type(foreground.pid) ~= "number"
-		or type(owner.pid) ~= "number"
-		or type(foreground.name) ~= "string"
-		or type(owner.name) ~= "string"
-	then
-		return false
-	end
-	if foreground.pid ~= owner.pid or foreground.name ~= owner.name then
-		return false
-	end
-	local name =
-		table.concat({ foreground.name, foreground.path or "", foreground.script or "" }, " "):lower()
-	return name:find(kind, 1, true) ~= nil
-end
-
-local function snapshot(rt, client, record)
-	if record.state == "closed" then
-		return false
-	end
-	record.inputReady, record.nativeState, record.nativeOwner = false, nil, nil
-	record.blockedKind = nil
-	local ok, process = pcall(client.block, record.sessionId, record.blockId, "process")
-	if not ok then
-		record.state = "disconnected"
-		records.save(rt, record, "snapshot")
-		return false
-	end
-	local alive = process_matches(rt, process, record)
-	if type(process.last_exit) == "table" then
-		record.exitCode = process.last_exit.exit_code
-		record.state = process.last_exit.exit_code == 0 and "exited" or "error"
-	elseif not alive then
-		record.state = "unknown"
-	else
-		record.state = "unknown"
-		local got, status = pcall(client.block, record.sessionId, record.blockId, "program_status")
-		if got then
-			for _, entry in ipairs(status.records or {}) do
-				local app = entry.effective_app or entry.app or ""
-				local matching_app = app:lower():find(record.kind, 1, true) ~= nil
-				if record.transport == "exec" then
-					matching_app = app == "orc"
-				end
-				if matching_app and (entry.id == nil or entry.id == rt.null) then
-					local state = entry.state
-					if
-						state == "working"
-						or state == "blocked"
-						or state == "idle"
-						or state == "done"
-						or state == "error"
-					then
-						record.state = state
-						record.nativeState, record.nativeOwner = state, entry.owner
-						record.inputReady = record.hookState == "idle"
-							and (state == "idle" or state == "done")
-							and input_owner_matches(process, entry.owner, record.kind)
-						record.blockedKind = state == "blocked"
-								and type(entry.kind) == "string"
-								and entry.kind ~= ""
-								and entry.kind ~= "no-evidence"
-								and entry.kind
-							or nil
-					end
-				end
-			end
-		end
-	end
-	local durable =
-		records.read_record(rt, records.record_path(rt, record.root, record.task, record.path))
-	if durable and durable.runId == record.runId and durable.acknowledged then
-		record.acknowledged = true
-	end
-	local evidence = report(rt, record)
-	if
-		record.hookState == "blocked"
-		and record.state ~= "exited"
-		and record.state ~= "error"
-		and not (record.nativeState == "working" and not record.blockedKind)
-	then
-		record.state = "blocked"
-	elseif record.hookState == "working" and (record.state == "idle" or record.state == "done") then
-		record.state = "working"
-	end
-	if
-		not evidence
-		and record.hookState == "idle"
-		and not record.blockedKind
-		and (
-			record.state == "working"
-			or record.state == "idle"
-			or record.state == "done"
-			or record.state == "blocked"
-		)
-	then
-		record.state = "turn-ended-no-report"
-	end
-	records.save(rt, record, "snapshot")
-	return record.state ~= "closed" and evidence
 end
 
 local function legacy_pending_exec(record)
@@ -393,56 +193,6 @@ local function review_body(rt, record, review)
 		.. "."
 end
 
-local function launch_block(found, record)
-	return found.host_id == record.hostId
-		and found.label == record.launchLabel
-		and found.flavor == TERMINAL_FLAVOR
-		and found.creator_name == TERMINAL_CREATOR
-end
-
-local function process_name_matches(value, expected)
-	return type(value) == "string" and util.fs.basename(value):lower() == expected
-end
-
-local function reconcile_launch(rt, client, record)
-	local listed = client.call("session.list_blocks", {}, record.sessionId)
-	local candidate
-	for _, block in ipairs(listed.blocks or {}) do
-		if block.label == record.launchLabel then
-			assert(not candidate, "orc pane: multiple Rex blocks match the pending launch")
-			candidate = block
-		end
-	end
-	assert(
-		candidate
-			and type(candidate.block_id) == "string"
-			and candidate.block_id ~= ""
-			and launch_block(candidate, record),
-		"orc pane: pending launch has no unique local terminal with its run label"
-	)
-	local process = client.block(record.sessionId, candidate.block_id, "process")
-	local child = type(process.child) == "table" and process.child or {}
-	local matching_name = record.transport == "exec"
-		or process_name_matches(child.name, record.kind)
-		or process_name_matches(child.path, record.kind)
-		or process_name_matches(child.script, record.kind .. ".js")
-	assert(
-		matching_name
-			and type(child.cwd) == "string"
-			and (uv.fs_realpath(child.cwd) or child.cwd) == record.path
-			and process_matches(rt, process, record, candidate.block_id),
-		"orc pane: pending launch process does not match the worker and checkout"
-	)
-	verify_server(client, record)
-	record.blockId = candidate.block_id
-	record.windowId = type(candidate.window_id) == "string" and candidate.window_id or nil
-	records.save(rt, record)
-end
-
----@class orc.WorkerLayout
----@field layout 'grid'|'skipped'|'failed'
----@field layoutReason? string
-
 ---@param layout? orc.WorkerLayout
 local function start_result(rt, record, layout)
 	return response.result(
@@ -457,58 +207,6 @@ local function start_result(rt, record, layout)
 			path = record.path,
 		}, layout or {})
 	)
-end
-
----Hooks cannot call Rex, so REX_SESSION is compared only when the terminal sets it.
-local function session_matches(rt, record)
-	local session = rt.env.REX_SESSION
-	return not session or session == "" or session == record.sessionId
-end
-
----@param client orc.RexClient
----@param session string
----@return table
-local function session_view(client, session)
-	return client.call("session.view", { session_id = session }, session)
-end
-
----@param rt orc.Runtime
----@param client orc.RexClient
----@param record orc.Worker
----@param new_block? string
----@param window? string Window containing both caller and worker before close.
----@return orc.WorkerLayout
-local function tile(rt, client, record, new_block, window)
-	local ok, layout = pcall(function()
-		local cache = rt.env.XDG_CACHE_HOME or rt.path(assert(rt.env.HOME, "HOME is not set"), ".cache")
-		local file = rt.path(cache, "orc", "rex-layout", codec.sha256(record.sessionId))
-		return records.with_task_lock(rt, file, function()
-			local grid = require("orc.rex_grid")
-			local anchor = rt.env.REX_BLOCK
-			local layer, current_window = grid.find_layer(session_view(client, record.sessionId), anchor)
-			if not layer or (window and window ~= current_window) then
-				return { layout = "skipped", layoutReason = "anchor is outside the worker's tiled window" }
-			end
-			local calls, reason = grid.plan(layer, anchor, new_block)
-			if not calls then
-				return { layout = "skipped", layoutReason = reason }
-			end
-			for _, call in ipairs(calls) do
-				local now = os.time()
-				assert(uv.fs_utime(file .. ".lock", now, now))
-				call.arguments.session_id = record.sessionId
-				client.call(call.method, call.arguments, record.sessionId)
-			end
-			return { layout = "grid" }
-		end, true)
-	end)
-	if not ok then
-		return {
-			layout = "failed",
-			layoutReason = tostring(layout):match("^(.-)\nstack traceback:") or tostring(layout),
-		}
-	end
-	return layout
 end
 
 -- Rex's create RPC alone can take ten seconds before reconciliation begins.
@@ -535,18 +233,18 @@ local function start(rt, feature, task, values, file, servers)
 				not legacy_pending_exec(previous),
 				"orc pane: pending Exec launch predates the readiness handshake"
 			)
-			local client = client_for(rt, previous)
+			local client = pane.client_for(rt, previous)
 			local recovered
 			if not previous.blockId and previous.launchLabel then
-				reconcile_launch(rt, client, previous)
+				pane.reconcile_launch(rt, client, previous)
 				recovered = previous.blockId
 			end
 			if previous.blockId then
-				snapshot(rt, client, previous)
+				pane.snapshot(rt, client, previous, report)
 			end
 			if recovered and (previous.here or (previous.here == nil and values.here)) then
-				if rt.env.REX_BLOCK and session_matches(rt, previous) then
-					layout = tile(rt, client, previous, recovered)
+				if rt.env.REX_BLOCK and pane.session_matches(rt, previous) then
+					layout = pane.tile(rt, client, previous, recovered)
 				else
 					layout = { layout = "skipped", layoutReason = "no anchor in the worker's Rex session" }
 				end
@@ -597,11 +295,11 @@ local function start(rt, feature, task, values, file, servers)
 		brief = brief,
 	}
 	assert(rt.env.REX_BLOCK, "orc pane: start needs a local Rex anchor")
-	local_block(client, record, rt.env.REX_BLOCK)
+	pane.local_block(client, record, rt.env.REX_BLOCK)
 	local creators = client.call("block_creator.list", {})
 	local terminal
 	for _, creator in ipairs(creators.creators or {}) do
-		if creator.name == TERMINAL_CREATOR then
+		if creator.name == pane.TERMINAL_CREATOR then
 			assert(creator.host_id == record.hostId, "orc pane: terminal creator is remote")
 			terminal = true
 		end
@@ -659,7 +357,7 @@ local function start(rt, feature, task, values, file, servers)
 	end
 	local layout = {
 		block = {
-			flavor = TERMINAL_FLAVOR,
+			flavor = pane.TERMINAL_FLAVOR,
 			label = record.launchLabel,
 			options = {
 				shell = "none",
@@ -685,7 +383,7 @@ local function start(rt, feature, task, values, file, servers)
 	end
 	local ok, created = pcall(client.call, method, request, record.sessionId)
 	hinted(record, function()
-		client = client_for(rt, record)
+		client = pane.client_for(rt, record)
 		if
 			ok
 			and type(created.block_ids) == "table"
@@ -693,15 +391,15 @@ local function start(rt, feature, task, values, file, servers)
 			and type(created.block_ids[1]) == "string"
 			and created.block_ids[1] ~= ""
 		then
-			local block = local_block(client, record, created.block_ids[1])
+			local block = pane.local_block(client, record, created.block_ids[1])
 			assert(
-				launch_block(block, record),
+				pane.launch_block(block, record),
 				"orc pane: create reply does not identify the launched terminal"
 			)
 			record.blockId, record.windowId = created.block_ids[1], created.window_id
 			records.save(rt, record)
 		else
-			local recovered, reason = pcall(reconcile_launch, rt, client, record)
+			local recovered, reason = pcall(pane.reconcile_launch, rt, client, record)
 			if not recovered then
 				error(
 					(ok and "rex: creation returned no single block ID" or tostring(created))
@@ -711,9 +409,9 @@ local function start(rt, feature, task, values, file, servers)
 				)
 			end
 		end
-		snapshot(rt, client, record)
+		pane.snapshot(rt, client, record, report)
 	end)
-	local grid = record.here and tile(rt, client, record, record.blockId) or nil
+	local grid = record.here and pane.tile(rt, client, record, record.blockId) or nil
 	return start_result(rt, record, grid)
 end
 
@@ -724,8 +422,8 @@ local function follow_up(rt, record, values, review)
 		record.transport ~= "exec",
 		"orc pane: exec follow-ups are not supported; close and start a new worker, or use --transport tui"
 	)
-	local client = client_for(rt, record)
-	snapshot(rt, client, record)
+	local client = pane.client_for(rt, record)
+	pane.snapshot(rt, client, record, report)
 	local queue = values.queue
 		and record.nativeState == "working"
 		and (record.hookState == "working" or record.hookState == "idle")
@@ -738,8 +436,8 @@ local function follow_up(rt, record, values, review)
 	end
 	local process = client.block(record.sessionId, record.blockId, "process")
 	assert(
-		process_matches(rt, process, record)
-			and input_owner_matches(process, record.nativeOwner, record.kind),
+		pane.process_matches(rt, process, record)
+			and pane.input_owner_matches(process, record.nativeOwner, record.kind),
 		"orc pane: worker process changed; refusing terminal input"
 	)
 	local body = "Follow-up: " .. tostring(values.text)
@@ -768,9 +466,12 @@ local function follow_up(rt, record, values, review)
 			{ block_id = record.blockId, event = { type = "paste", payload = { text = text } } },
 			record.sessionId
 		)
-		client_for(rt, record)
+		pane.client_for(rt, record)
 		local current_process = client.block(record.sessionId, record.blockId, "process")
-		assert(process_matches(rt, current_process, record), "orc pane: process changed after paste")
+		assert(
+			pane.process_matches(rt, current_process, record),
+			"orc pane: process changed after paste"
+		)
 		local current_status = client.block(record.sessionId, record.blockId, "program_status")
 		local ready = false
 		for _, entry in ipairs(current_status.records or {}) do
@@ -783,7 +484,7 @@ local function follow_up(rt, record, values, review)
 					or not queue and (entry.state == "idle" or entry.state == "done")
 				)
 			then
-				ready = input_owner_matches(current_process, entry.owner, record.kind)
+				ready = pane.input_owner_matches(current_process, entry.owner, record.kind)
 					and entry.owner.pid == authorization.owner.pid
 					and entry.owner.name == authorization.owner.name
 			end
@@ -851,8 +552,8 @@ local PAUSE_WAIT_MS = 10000
 local function pause(rt, record)
 	assert(record.transport ~= "exec", "orc pane: exec workers cannot be paused; close them instead")
 	assert(record.state ~= "closed", "orc pane: worker is closed")
-	local client = client_for(rt, record)
-	snapshot(rt, client, record)
+	local client = pane.client_for(rt, record)
+	pane.snapshot(rt, client, record, report)
 	local function answer(status)
 		return response.result(
 			rt,
@@ -872,8 +573,8 @@ local function pause(rt, record)
 	end
 	local process = client.block(record.sessionId, record.blockId, "process")
 	assert(
-		process_matches(rt, process, record)
-			and input_owner_matches(process, record.nativeOwner, record.kind),
+		pane.process_matches(rt, process, record)
+			and pane.input_owner_matches(process, record.nativeOwner, record.kind),
 		"orc pane: worker process changed; refusing terminal input"
 	)
 	if not idle() then
@@ -881,7 +582,7 @@ local function pause(rt, record)
 		local deadline = rt.clock() + PAUSE_WAIT_MS
 		repeat
 			rt.sleep(250)
-			snapshot(rt, client, record)
+			pane.snapshot(rt, client, record, report)
 		until idle() or blocked() or rt.clock() >= deadline
 		if blocked() or not idle() then
 			return answer("not-paused")
@@ -889,7 +590,7 @@ local function pause(rt, record)
 	end
 	record.hookState = "idle"
 	records.save(rt, record, "event")
-	snapshot(rt, client, record)
+	pane.snapshot(rt, client, record, report)
 	return answer(record.hookState == "idle" and "paused" or "not-paused")
 end
 
@@ -913,7 +614,7 @@ function M.worker_run(rt, file)
 	)
 	local block, pid = rt.env.REX_BLOCK, uv.os_getpid()
 	assert(
-		session_matches(rt, record)
+		pane.session_matches(rt, record)
 			and block
 			and block ~= ""
 			and (not record.blockId or record.blockId == block),
@@ -1000,7 +701,7 @@ local function wait_for(rt, record, timeout, until_report)
 		})
 	end
 	assert(record.blockId, "orc pane: launch has no confirmed owned block")
-	local client = client_for(rt, record)
+	local client = pane.client_for(rt, record)
 	local changed, connected = true, false
 	local stream, generation = nil, 0
 	local function close_stream()
@@ -1065,8 +766,8 @@ local function wait_for(rt, record, timeout, until_report)
 					record.state = terminal_state
 					evidence = report(rt, record)
 				else
-					client_for(rt, record)
-					evidence = snapshot(rt, client, record)
+					pane.client_for(rt, record)
+					evidence = pane.snapshot(rt, client, record, report)
 				end
 				last_snapshot = rt.clock()
 				if record.state == "turn-ended-no-report" then
@@ -1277,84 +978,21 @@ local function unreviewed(rt, record)
 		.. "; pass --no-review only for an abandoned, stalled or failed task, an unavailable review skill, or a non-risky fix round the orchestrator verified (record why in the task log)"
 end
 
----@param rt orc.Runtime
----@param client orc.RexClient
----@param record orc.Worker
----@return { window?:string, outcome?:orc.WorkerLayout }?
-local function closing_layout(rt, client, record)
-	if record.here == false then
-		return nil
-	end
-	local anchor = rt.env.REX_BLOCK
-	if not anchor or anchor == "" or not session_matches(rt, record) then
-		return record.here
-				and {
-					outcome = { layout = "skipped", layoutReason = "no anchor in the worker's Rex session" },
-				}
-			or nil
-	end
-	local ok, window = pcall(function()
-		local grid = require("orc.rex_grid")
-		local view = session_view(client, record.sessionId)
-		local worker_layer, worker_window = grid.find_layer(view, assert(record.blockId))
-		if worker_layer and grid.find_layer(view, anchor) == worker_layer then
-			return worker_window
-		end
-	end)
-	if not ok then
-		return { outcome = { layout = "failed", layoutReason = tostring(window) } }
-	end
-	if window then
-		return { window = window }
-	end
-	return record.here
-			and {
-				outcome = {
-					layout = "skipped",
-					layoutReason = "anchor is outside the worker's tiled window",
-				},
-			}
-		or nil
-end
-
----@return string? refusal Why the worker still needs a review.
----@return {client:orc.RexClient, window?:string, outcome?:orc.WorkerLayout}? layout
-local function close_owned(rt, record, authorize, validated)
-	local client = client_for(rt, record)
-	assert(record.blockId, "orc pane: run has no confirmed owned block")
-	local process = client.block(record.sessionId, record.blockId, "process")
-	local exited = type(process.last_exit) == "table"
-	assert(
-		(exited and type(process.child) ~= "table") or process_matches(rt, process, record),
-		"orc pane: process changed; refusing to close block"
-	)
-	verify_server(client, record)
-	local layout
-	if validated then
-		layout = closing_layout(rt, client, record)
-	end
-	local refusal = authorize(exited)
-	if refusal then
-		return refusal
-	end
-	if not validated then
-		layout = closing_layout(rt, client, record)
-	end
-	client.call("block.close", { block_id = record.blockId }, record.sessionId)
-	if layout then
-		return nil, { client = client, window = layout.window, outcome = layout.outcome }
-	end
-end
-
 local function validation_ready(rt, record)
 	if record.state == "closed" or not record.blockId then
 		return false
 	end
-	local client = client_for(rt, record)
-	if not (snapshot(rt, client, record) and record.inputReady and record.reportStatus == "done") then
+	local client = pane.client_for(rt, record)
+	if
+		not (
+			pane.snapshot(rt, client, record, report)
+			and record.inputReady
+			and record.reportStatus == "done"
+		)
+	then
 		return false
 	end
-	verify_server(client, record)
+	pane.verify_server(client, record)
 	return true
 end
 
@@ -1454,7 +1092,7 @@ local function close(rt, record, force, no_review, review, validated)
 	local refusal, layout, warning
 	local pane_closed = false
 	if force and not already_closed and record.transport == "tui" and record.blockId then
-		local ok, value, owned_layout = pcall(close_owned, rt, record, function()
+		local ok, value, owned_layout = pcall(pane.close_owned, rt, record, function()
 			return authorize(true)
 		end, false)
 		if ok then
@@ -1467,7 +1105,7 @@ local function close(rt, record, force, no_review, review, validated)
 	elseif force or already_closed then
 		refusal = authorize(true)
 	else
-		refusal, layout = hinted(record, close_owned, rt, record, authorize, validated)
+		refusal, layout = hinted(record, pane.close_owned, rt, record, authorize, validated)
 		pane_closed = not refusal
 	end
 	if refusal then
@@ -1487,7 +1125,8 @@ local function close(rt, record, force, no_review, review, validated)
 		local file = records.record_path(rt, record.root, record.task, record.path)
 		pcall(rt.remove, (file:gsub("%.json$", "")) .. ".mcp.json")
 	end
-	local outcome = layout and (layout.outcome or tile(rt, layout.client, record, nil, layout.window))
+	local outcome = layout
+		and (layout.outcome or pane.tile(rt, layout.client, record, nil, layout.window))
 	return response.result(
 		rt,
 		0,
@@ -1511,7 +1150,7 @@ end
 ---@return string[] skipped Paths with mismatched or missing record identities.
 function M.collect(rt, cwd, opts)
 	return records.collect(rt, cwd, opts, function(record)
-		snapshot(rt, client_for(rt, record), record)
+		pane.snapshot(rt, pane.client_for(rt, record), record, report)
 	end)
 end
 
@@ -1543,7 +1182,7 @@ function M.event(rt, input)
 	)
 	assert(
 		type(record.blockId) == "string"
-			and session_matches(rt, record)
+			and pane.session_matches(rt, record)
 			and rt.env.REX_BLOCK == record.blockId,
 		"orc worker: Rex block identity mismatch"
 	)
@@ -1601,7 +1240,7 @@ local function prune(rt, path)
 			local layout, layout_reason
 			local ok, reason = pcall(records.with_task_lock, rt, file, function()
 				worker = assert(records.read_record(rt, file), "orc pane: worker not found")
-				local evidence = snapshot(rt, client_for(rt, worker), worker)
+				local evidence = pane.snapshot(rt, pane.client_for(rt, worker), worker, report)
 				local completed = (worker.state == "idle" or worker.state == "done")
 					and worker.reportStatus == "done"
 					and evidence
