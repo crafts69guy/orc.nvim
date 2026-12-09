@@ -1127,6 +1127,33 @@ Test.test(
 	end
 )
 
+Test.test("integrations bundled ICM Architect is explicit-only", function()
+	local real = runtime.new()
+	local bundled = real.path(real.root, "skills", "icm-architect")
+	local skill = assert(real.read(real.path(bundled, "SKILL.md")))
+	local policy = assert(real.read(real.path(bundled, "agents", "openai.yaml")))
+	local codex_skill = "/home/u/.codex/plugins/cache/m/orc/1.0/skills/icm-architect/"
+	local files = {
+		["/home/u/.claude/settings.json"] = '{"enabledPlugins":{"orc@m":true}}',
+		["/home/u/.claude/plugins/installed_plugins.json"] = '{"plugins":{"orc@m":[{"scope":"user","installPath":"/plugin"}]}}',
+		["/plugin/skills/icm-architect/SKILL.md"] = skill,
+		["/home/u/.codex/config.toml"] = '[plugins."orc@m"]\nenabled = true',
+		[codex_skill .. "SKILL.md"] = skill,
+		[codex_skill .. "agents/openai.yaml"] = policy,
+	}
+	local skills = {}
+	for _, source in ipairs(context.collect((fake({ files = files }))).sources) do
+		if source.kind == "skill" then
+			Test.eq(source.origin, "orc@m")
+			skills[#skills + 1] = { source.harness, source.name, source.manual, source.listing }
+		end
+	end
+	Test.eq(skills, {
+		{ "claude", "icm-architect", true, 0 },
+		{ "codex", "icm-architect", true, 0 },
+	})
+end)
+
 Test.test(
 	"integrations context reports heavy budgets missing long broad descriptions and lesson issues",
 	function()

@@ -108,6 +108,13 @@ This explicit-only skill returns a revised prompt with primary sources, a method
 and an independent check. It can propose a prototype within the task's scope
 and leaves product and preference decisions to you.
 
+[ICM Architect](skills/icm-architect/SKILL.md) builds a workspace from a process
+or idea, or maps and restructures an existing folder, repository or vault. Run
+`/orc:icm-architect` in Claude Code or select `orc:icm-architect` from Codex's
+`$` menu. Both require explicit invocation. The skill includes templates and
+optional local Python helpers for note indexes, link checks, JSONL graph export
+and quote verification. Orc runs on LuaJIT independently of those helpers.
+
 ## Commands
 
 | Command | Purpose |

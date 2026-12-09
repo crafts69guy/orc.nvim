@@ -41,3 +41,22 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## ICM Architect
+
+`skills/icm-architect/` bundles material from [RinDig/icm-architect at
+`8bc2f5610d3843b3ffa31a142effe6b6337fef3c`](https://github.com/RinDig/icm-architect/tree/8bc2f5610d3843b3ffa31a142effe6b6337fef3c).
+Copyright (c) 2026 Jake Van Clief. Distributed under the
+[MIT License](skills/icm-architect/LICENSE).
+
+Orc adapts `SKILL.md` for explicit invocation and local workspace safeguards,
+adds the Codex policy in `agents/openai.yaml`, and replaces the optional Graphify
+step in `references/system-map.md` with a local inventory. Orc adapts both
+`references/system-map.md` and `references/bundle-from-sources.md` to use the
+shared starter-copy instructions, and those references and `references/forms.md`
+to support manual checks. The Orc-authored `scripts/README.md` carries local
+guidance for copied and retained helpers. Orc omits the upstream
+README and `scripts/viz.py`, which embeds note bodies in HTML that loads external
+scripts and renders untrusted Markdown without sanitizing it. The adaptations
+remove viewer references from `SKILL.md`, `references/forms.md` and the `links.py`
+docstring. The `--graph` JSONL export remains available.
