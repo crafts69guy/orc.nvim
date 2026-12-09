@@ -9,6 +9,9 @@ change must touch, and release. User-facing behavior lives in the
 Install the [runtime dependencies](runtime-dependencies.md) and the development tools
 listed in the [README requirements](../README.md#requirements). Build the pinned coverage grammar
 once per checkout using the [coverage parser setup](coverage.md#parser-setup).
+Task worktrees get it from the main checkout: the `pre-start` hook in
+[`.config/wt.toml`](../.config/wt.toml) copies what
+[`.worktreeinclude`](../.worktreeinclude) selects, read from the main checkout.
 Direct LuaJIT scripts such as the eval tools use LuaJIT's standard module search
 paths. For rocks installed in a separate tree, export absolute paths first:
 

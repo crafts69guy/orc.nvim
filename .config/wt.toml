@@ -10,3 +10,6 @@ lua-language-server --check . --checklevel=Warning \
   --metapath="$lua_ls_dir/meta" --logpath="$lua_ls_dir/log"
 '
 '''
+
+[pre-start]
+copy = "wt step copy-ignored --require-include"
