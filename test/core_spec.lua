@@ -2594,14 +2594,15 @@ Test.test("core doctor reports Rex socket denial after finding the CLI", functio
 	Test.eq(checks["rex-session"].detail, "server socket access denied")
 end)
 
-Test.test("core hooks guide Rex agents to the real CLI without probing Rex", function()
+Test.test("core hooks tell Rex agents how to handle socket denials without probing Rex", function()
 	local rt = fake()
-	local hint = '"$REX_BIN_DIR/rex"'
+	local hint = "operation not permitted"
 	assert(not hooks.context(rt):find(hint, 1, true))
 	rt.env.REX_BLOCK = "block:1"
 	local context = hooks.context(rt)
 	assert(context:find(hint, 1, true))
-	assert(context:find("operation not permitted", 1, true))
+	assert(not context:find("REX_BIN_DIR", 1, true))
+	assert(not context:find("GUI", 1, true))
 	for _, command in ipairs(rt.commands) do
 		assert(command.argv[1] == "git")
 	end

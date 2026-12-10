@@ -353,7 +353,7 @@ function M.context(rt, cwd)
 	end
 	if (rt.env.REX_BLOCK or "") ~= "" then
 		text[#text + 1] =
-			'For Rex CLI commands, use `"$REX_BIN_DIR/rex"` when REX_BIN_DIR is set. `Rex.app/Contents/MacOS/rex` launches the macOS GUI, even with lowercase rex. If the CLI reports "operation not permitted" on the Rex socket, report the denial or request approval for that specific CLI command.'
+			'If the Rex CLI reports "operation not permitted" on the Rex socket, report the denial or request approval for that specific CLI command.'
 	end
 	if rt.env.ORC_PAIR == "1" or rt.env.ORC_PANES == "1" then
 		assert((rt.env.REX_BLOCK or "") ~= "", "orc: pair/pane mode needs a Rex terminal")
