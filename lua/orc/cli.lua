@@ -1,7 +1,7 @@
 local util = require("orc.util")
 local uv = require("luv")
 local M = {}
-M.version = "0.3.1"
+M.version = "0.3.2"
 M.usage = [[usage: orc <command> [args]
 
   claude|codex [--yolo] [--level default|high|max] [--panes|--no-panes|--pair] [--wt <branch>] [--base <ref>] [--inkdrop-mcp inherit|shared] [harness args]
