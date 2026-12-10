@@ -39,6 +39,8 @@ for name in pairs(assert(uv.os_environ())) do
 		assert(uv.os_unsetenv(name))
 	end
 end
+assert(uv.os_setenv("LUA_PATH", package.path))
+assert(uv.os_setenv("LUA_CPATH", package.cpath))
 local runtime = require("orc.runtime")
 local support = require("test.support.harness")
 local util = require("orc.util")

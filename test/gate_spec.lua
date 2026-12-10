@@ -368,6 +368,7 @@ end)
 
 Test.test("gate independent processes serialize and interrupt releases its lock", function()
 	local rt, lock = fixture()
+	rt.env.HOME = assert(os.getenv("HOME"))
 	local bin, interpreter = rt.path(rt.root, "bin", "orc"), assert(uv.exepath())
 	local children = {}
 	local function start(command, on_stderr)
