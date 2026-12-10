@@ -40,4 +40,4 @@ Escalate decisions that conflict with the brief. Report these sections:
 - Notes: deviations and unverified behavior.
 - Docs: exported interfaces and documentation updated.
 
-Keep the final report concise (about 60 lines max); put long logs/outputs under `.scratch/` and cite their paths.
+Keep the final report to what the orchestrator needs to accept or act on; put long logs/outputs under `.scratch/` and cite their paths.

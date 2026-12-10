@@ -28,8 +28,8 @@ worker is still `working`; wait again without `--until report`.
    rg '^\+.*(//|/\*|--)'` for TypeScript and Lua. With no match, skip
    comment-sicko and record the command and the zero count in the task log.
 1. Start `orc:comment-sicko` (Codex: the `comment-sicko` agent) in the task
-   checkout with the scope. Pick its reasoning effort for the job. Do not restate
-   its rules. Save its report to `.scratch/<feature>/<task>-no-comments.md`.
+   checkout with the scope. Do not restate its rules. Save its report to
+   `.scratch/<feature>/<task>-no-comments.md`.
 2. Inspect the report and `git diff`. Reject edits to application code, edits
    outside the scope, deleted exceptions, false `MUST KILL` reasons and flags that
    treat kept, intentional code as guilty. Reshape flags on surprises in our code

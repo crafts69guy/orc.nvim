@@ -123,5 +123,6 @@
   `--kind` and preserve prior work.
 - Use one task per context and record state in the plan and
   `.scratch/<feature>/log.md`. Log progress after accepting and closing a worker.
-  If a large session has been idle for more than an hour, use `/clear` and reload
-  from the log: its prompt cache has expired, so resuming costs the full context.
+  If a large session has been idle for more than an hour, tell the user to run
+  `/clear` and reload from the log: its prompt cache has expired, so resuming
+  costs the full context.

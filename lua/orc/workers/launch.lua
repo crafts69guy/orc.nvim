@@ -74,7 +74,7 @@ local function prompt_text(rt, record, body)
 		.. " If you need an answer to continue, end the turn with a Status: "
 		.. question_status
 		.. " report that puts the exact questions first. Never wait at an interactive prompt."
-		.. " Keep the final report concise (about 60 lines max); put long logs/outputs in files under .scratch/ and cite their paths."
+		.. " Keep the final report to what the orchestrator needs to accept or act on; put long logs/outputs in files under .scratch/ and cite their paths."
 	if role == "scoper" then
 		return prompt
 			.. " Do not modify files. End your final message with the report. Include Run: "

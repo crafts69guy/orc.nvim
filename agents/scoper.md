@@ -20,4 +20,4 @@ End with a report containing:
 - Validation: commands and actual results, distinguishing proposed checks from runs.
 - Decisions: unresolved choices or constraints; say none when resolved.
 
-Keep the final report concise (about 60 lines max); put long logs/outputs under `.scratch/` and cite their paths.
+Keep the final report to what the orchestrator needs to accept or act on; put long logs/outputs under `.scratch/` and cite their paths.
