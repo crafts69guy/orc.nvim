@@ -127,7 +127,7 @@ local function unreviewed(rt, record)
 		.. response.worker_target_hint(record.task, record.path)
 		.. " and wait for it, then close; or "
 		.. response.independent_review_hint(record)
-		.. "; pass --no-review only for an abandoned, stalled or failed task, an unavailable review skill, or a non-risky fix round the orchestrator verified (record why in the task log)"
+		.. "; pass --no-review only for an abandoned, stalled or failed task, or a non-risky fix round the orchestrator verified (record why in the task log)"
 end
 
 local function validation_ready(rt, record)

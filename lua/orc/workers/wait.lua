@@ -188,6 +188,16 @@ function M.wait_for(rt, record, timeout, until_report, report, reviewable, valid
 								.. target
 								.. "; if the diff turned risky, "
 								.. response.independent_review_hint(record)
+						elseif record.risk == "risky" then
+							answer.next = ready
+								.. response.independent_review_hint(record)
+								.. "; for a fix round that keeps the reviewed premise and adds no risky area, orc pane review "
+								.. response.worker_target_hint(
+									record.task,
+									record.path,
+									"--target",
+									"<paths changed in the round>"
+								)
 						else
 							next_command = "review"
 							answer.next = ready

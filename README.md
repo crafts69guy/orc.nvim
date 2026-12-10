@@ -136,7 +136,7 @@ and quote verification. Orc runs on LuaJIT independently of those helpers.
 | `orc pane review <task> --path <dir> [--skill ponytail-review\|ponytail-audit] [--target <range\|paths>]` | Send an idle TUI worker a read-only review of its uncommitted diff (else `<base>...HEAD`). `pane wait` reports whether the checkout changed. Recheck fix-round paths with `--target` unless a new risky area requires independent review. |
 | `orc pane review-begin <task> --path <dir> --review <new-file> [--prompt <file>]` | Pin the current run and write its review package to `<new-file>.diff`. The JSON result gives the absolute `package` path. The checkout must have changes or task commits. Pass `--prompt` to check the reviewer prompt for wording that pre-judges findings. Save the verdict at `--review` and pass that path to `pane close --review` after accepting it. |
 | `orc pane validate <task> --path <dir> --check '<cmd>'` | Run a trusted targeted check with `sh -c` in the checkout of an idle Single TUI implementer started with `--risk non-risky`. A successful check authorizes `close --validated` for the same run and Git fingerprint. |
-| `orc pane wait ... --until report` | Wait for a matching report, user-action block, exit/error, missing ACK or report, stall, or timeout. A done report may provide a `next` hint with its primary command in `nextArgv`. With `validationEligible`, the hint names `pane validate` and omits `nextArgv`, since the check command is input. Follows new runs and lists replaced ones in `previousRuns`. Failures return `state: "wait-failed"` with a `hint`. |
+| `orc pane wait ... --until report` | Wait for a matching report, user-action block, exit/error, missing ACK or report, stall, or timeout. A done report may provide a `next` hint with its primary command in `nextArgv`. With `validationEligible`, the hint names `pane validate` and omits `nextArgv`, since the check command is input. For an implementer started with `--risk risky`, the hint names `pane review-begin` first and omits `nextArgv`. Follows new runs and lists replaced ones in `previousRuns`. Failures return `state: "wait-failed"` with a `hint`. |
 | `orc pane pause <task> --path <dir>` | Interrupt a working TUI worker with Esc (or record a manual Esc); resume with `orc pane prompt` |
 | `orc gate [--label <name>] [--log <file>] [--timing] -- <cmd...>` | Serialize heavy commands across the machine, stream output, and optionally record logs or emit queue and command timing |
 | `orc status --json` | Feature/task/worker snapshot with warnings for shared stash entries, unclaimed task worktrees, and features ready to archive. Also usable outside Rex. |
@@ -207,11 +207,10 @@ red before green, brief edge cases, deterministic tests, property tests and
 coverage as a diagnostic. For a risky task the orchestrator reruns one red claim
 and tries one mutant of its own; workers do not run mutation probes. The skill's
 JavaScript and TypeScript section adapts fast-check's `javascript-testing-expert`
-skill. When the root `package.json` lists no
-`fast-check`, session context asks the orchestrator to recommend the library once;
-it installs it only with the user's approval. The upstream skill is not recommended
-because it self-installs packages and asks for test comments whatever the project's
-comment rules say.
+skill. When a JavaScript or TypeScript project lacks `fast-check`, the skill
+recommends it once and installs it only with the user's approval. The upstream
+skill is not recommended because it self-installs packages and asks for test
+comments whatever the project's comment rules say.
 
 Tasks that change browser UI also name the explicit-only
 [ui-verification](skills/ui-verification/SKILL.md) skill. It drives the page with ego

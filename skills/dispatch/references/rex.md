@@ -46,9 +46,10 @@ outputs and verdicts in that report and accept both before closing.
   to answer the questions in the same TUI worker. For exec workers and TUI workers that
   exited, errored, or hit a rate limit, give the answers to a new TUI worker in its brief.
   A done report adds `next`: `orc pane validate` then `close --validated` for a
-  validation-eligible implementer (`validationEligible: true`), otherwise
-  `orc pane review` for a TUI implementer's work run and `orc pane close` after its
-  review run (directly for scopers and exec workers).
+  validation-eligible implementer (`validationEligible: true`), `pane review-begin`
+  without `nextArgv` for a risky one, otherwise `orc pane review` for a TUI
+  implementer's work run and `orc pane close` after its review run (directly for
+  scopers and exec workers).
   When the active level requires independent review, use `pane review-begin` to
   create the review package, then use the saved verdict with `close --review <file>`.
   After five idle minutes without that report it returns `turn-ended-no-report` with a hint.

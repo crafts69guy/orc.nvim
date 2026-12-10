@@ -1007,6 +1007,33 @@ Test.test("workers replay wait command hints for task names starting with a dash
 	assert(answer.next:find(" --review <saved report> -- -task", 1, true))
 end)
 
+Test.test("workers risky wait hint puts --target before a dash task name", function()
+	local rt, state = fake()
+	local cli = require("orc.cli")
+	local started = cli.run(rt, {
+		"pane",
+		"start",
+		"--path",
+		rt.cwd,
+		"--brief",
+		rt.cwd .. "/brief.md",
+		"--risk",
+		"risky",
+		"--",
+		"feature",
+		"-task",
+	})
+	Test.eq(started.code, 0)
+	state.hook("UserPromptSubmit")
+	state.report()
+	state.hook("Stop")
+	state.native = "idle"
+	local wait = cli.run(rt, { "pane", "wait", "--path", rt.cwd, "--timeout", "0", "--", "-task" })
+	local answer = rt.decode(wait.out)
+	assert(answer.next:find(" --target <paths changed in the round> -- -task", 1, true), answer.next)
+	Test.eq(answer.nextArgv, nil)
+end)
+
 Test.test(
 	"workers report waits accept working reports and ignore native no-evidence blocks",
 	function()
@@ -4955,6 +4982,18 @@ Test.test("workers validation rejects stale or failed check evidence", function(
 	end
 end)
 
+Test.test("workers wait sends a risky implementer straight to independent review", function()
+	local rt, state = review_fixture(nil, nil, { "--risk", "risky" })
+	rt.write(rt.cwd .. "/tracked.txt", "changed\n")
+	state.report()
+	local info = state.run("wait").result
+	local independent = assert(info.next:find("orc pane review-begin task", 1, true))
+	local self_review = assert(info.next:find("orc pane review task", 1, true))
+	assert(independent < self_review)
+	assert(info.next:find("--target <paths changed in the round>", 1, true))
+	Test.eq({ info.validationEligible, info.nextArgv }, {})
+end)
+
 Test.test("workers validation refuses to run against ineligible or changed workers", function()
 	for _, scenario in ipairs({
 		"working",
@@ -5805,6 +5844,7 @@ Test.test("workers review frames a read-only reviewer turn per worker kind", fun
 			"Do not edit, create, delete or stage files",
 			"run no tests",
 			call .. " on the uncommitted changes",
+			"If the skill is unavailable, review with that role's checklist.",
 			"End your final message with the report; do not write a report file",
 			"Findings numbered with file citations",
 			"what the orchestrator needs to accept or act on",

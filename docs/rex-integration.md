@@ -64,9 +64,8 @@ deletions or mode changes require a new review. Records missing a tree or staged
 fingerprint require a matching checkout fingerprint. `pane close` reports
 `reviewDelta: "comments-only"` when the deletion check authorizes closure. Scopers,
 exec workers and exited processes are exempt from the review requirement. Use
-`close --no-review` for an abandoned, stalled or failed task, an unavailable review
-skill, or a non-risky fix round the orchestrator verified. Record the reason in the
-task log.
+`close --no-review` for an abandoned, stalled or failed task, or a non-risky fix
+round the orchestrator verified. Record the reason in the task log.
 
 For an independent review, first run
 `orc pane review-begin <task> --path <dir> --review <new-file> [--prompt <file>]`.
