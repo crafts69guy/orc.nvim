@@ -107,8 +107,17 @@ local function fixture()
 	return rt, state, run, usage
 end
 
+Test.test("context warning is off unless ORC_CONTEXT_WARN sets a threshold", function()
+	local rt, state, run, usage = fixture()
+	state.transcript = usage(900000)
+	Test.eq(run(), { code = 0, out = "" })
+	rt.env.ORC_CONTEXT_WARN = "900000"
+	assert(rt.decode(run().out).systemMessage:find("~900k tokens (warn at 900k)", 1, true))
+end)
+
 Test.test("context warning uses latest main-thread usage including both caches", function()
 	local rt, state, run, usage = fixture()
+	rt.env.ORC_CONTEXT_WARN = "200000"
 	state.transcript = usage(199999)
 	Test.eq(run(), { code = 0, out = "" })
 	state.transcript = usage(200000)
@@ -127,7 +136,7 @@ Test.test("context warning uses latest main-thread usage including both caches",
 	assert(run().out ~= "")
 	state.transcript = state.transcript .. "\n{}\ninvalid\n" .. usage(5)
 	Test.eq(run().out, "")
-	for _, role in ipairs({ "implementer", "scoper", "reviewer", "shipper" }) do
+	for _, role in ipairs({ "implementer", "scoper", "reviewer", "comment-sicko" }) do
 		rt.env.ORC_ROLE, state.transcript = role, usage(300000)
 		Test.eq(run().out, "")
 	end
@@ -151,11 +160,10 @@ Test.test("context warning thresholds and unusable transcripts fail quietly", fu
 	state.transcript = usage(41)
 	Test.eq(run().out, "")
 	for _, value in ipairs({ "bad", "-1", "inf", "nan", "0.0", "" }) do
-		rt.env.ORC_CONTEXT_WARN, state.transcript = value, usage(200000)
-		assert(run().out ~= "", value)
-		state.transcript = usage(199999)
-		Test.eq(run().out, "")
+		rt.env.ORC_CONTEXT_WARN, state.transcript = value, usage(300000)
+		assert(run().out == "", value)
 	end
+	rt.env.ORC_CONTEXT_WARN = "200000"
 	for _, payload in ipairs({ {}, { transcript_path = "" }, { transcript_path = false } }) do
 		Test.eq(run(payload).out, "")
 	end
@@ -177,6 +185,7 @@ end)
 
 Test.test("context warning accepts verified Codex rollout last input usage", function()
 	local rt, state, run = fixture()
+	rt.env.ORC_CONTEXT_WARN = "200000"
 	local function event(info, kind)
 		return rt.encode({ type = "event_msg", payload = { type = kind or "token_count", info = info } })
 	end
@@ -200,7 +209,7 @@ end)
 
 Test.test("context warning reads only a bounded tail of large real files", function()
 	local rt, dir = runtime.new(), Test.temp()
-	rt.env = { ORC = "1" }
+	rt.env = { ORC = "1", ORC_CONTEXT_WARN = "200000" }
 	local path = rt.path(dir, "large.jsonl")
 	local usage = rt.encode({ message = { usage = { input_tokens = 300000 } } })
 	rt.write(path, usage .. "\n" .. string.rep("x", 1024 * 1024) .. "\n{}\n")

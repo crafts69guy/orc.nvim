@@ -76,8 +76,8 @@ machine-readable stdout and send diagnostics to stderr. See [runtime dependencie
 The `UserPromptSubmit` context hook checks only a 512 KiB transcript tail for the
 latest main-thread input usage (Claude usage plus cache tokens, or Codex rollout
 `event_msg` / `token_count` → `info.last_token_usage.input_tokens`). It emits a
-user warning and orchestration context at `ORC_CONTEXT_WARN` (default 200000);
-`0` disables it and workers skip it. Missing or unusable usage produces no output.
+user warning and orchestration context at `ORC_CONTEXT_WARN`, which is off unless
+it is a positive number; workers skip it. Missing or unusable usage produces no output.
 
 Captured commands receive an argv list. Interactive harnesses inherit file
 descriptors 0/1/2 and propagate exit/signal status. No shell is used to concatenate
@@ -239,6 +239,10 @@ same-user programs or access to a terminal server. Real restrictions come from t
 harness/OS sandbox and available credentials.
 
 The command guard blocks restricted roles from changing the Git stash shared by all worktrees.
+Push and pull request commands need the user: for the main Claude agent the guard
+returns `ask`, and it denies them for every other role. For the main agent in
+Codex, which rejects `ask` (its payload carries `turn_id`), and under
+`bypassPermissions`, it returns nothing and the harness's permissions decide.
 It also warns the main Claude agent, without blocking, when a top-level `cd` targets a
 folder other than `$CLAUDE_PROJECT_DIR`, because that `cd` persists in its shell; `cd` inside
 `( )` or `$( )` runs in a subshell and does not warn.

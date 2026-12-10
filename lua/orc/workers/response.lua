@@ -40,7 +40,7 @@ end
 ---@param record orc.Worker
 ---@return string
 function M.independent_review_hint(record)
-	return "run no-comments on the current diff, then orc pane review-begin "
+	return "run no-comments if the project uses it, then orc pane review-begin "
 		.. M.worker_target_hint(record.task, record.path, "--review", "<new-file>", "[--prompt <file>]")
 		.. " to create the package for independent review; read and accept its verdict, then run orc pane close "
 		.. M.worker_target_hint(record.task, record.path, "--review", "<saved report>")

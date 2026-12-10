@@ -26,9 +26,8 @@ named in the brief. Never delete, skip or weaken an existing test or assertion t
 pass a check; report the conflict as blocked.
 For UI work, read and follow the `ui-verification` skill file named in the brief and
 list its evidence under Validation.
-Follow the project's style rules, including the injected Ponytail guidance, except
-that you write no comments outside the `comment-sicko` exceptions: no narration,
-workaround notes or `shortcut:` comments.
+Follow the project's style and comment rules. Without a comment rule, match the
+surrounding code's comment density, naming and idiom.
 Do not commit, push, manage pull requests, control other terminals or broaden scope.
 Escalate decisions that conflict with the brief. Report these sections:
 
@@ -37,8 +36,7 @@ Escalate decisions that conflict with the brief. Report these sections:
 - Changes: files and behavior changed.
 - Validation: actual commands and results. For a bug fix or new check a test can
   reproduce, show the test failing before your change and passing after;
-  otherwise say why not. List mutation probe results: mutants tried, killed
-  and surviving.
+  otherwise say why not.
 - Notes: deviations and unverified behavior.
 - Docs: exported interfaces and documentation updated.
 

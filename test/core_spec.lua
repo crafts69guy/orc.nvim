@@ -243,7 +243,7 @@ Test.test(
 Test.test("core Claude high mode and Rex mode are explicit per-run options", function()
 	local rt = fake()
 	rt.env.REX_SESSION, rt.env.REX_BLOCK = "session:1", "block:1"
-	for _, name in ipairs({ "implementer", "reviewer", "scoper", "shipper" }) do
+	for _, name in ipairs({ "implementer", "reviewer", "scoper", "comment-sicko" }) do
 		local tools = name == "implementer" and "Read, Write, Edit, Bash" or "Read, Grep, Glob, Bash"
 		rt.files["/plugin/agents/" .. name .. ".md"] = "---\nname: "
 			.. name
@@ -261,8 +261,9 @@ Test.test("core Claude high mode and Rex mode are explicit per-run options", fun
 		end
 	end
 	Test.eq(agents.implementer.model, "opus")
-	Test.eq(agents.scoper.model, "sonnet")
+	Test.eq(agents.scoper.model, "opus")
 	Test.eq(agents.reviewer.model, "opus")
+	Test.eq(agents["comment-sicko"].model, "sonnet")
 	Test.eq(agents.scoper.tools, { "Read", "Grep", "Glob", "Bash" })
 	Test.eq(agents.implementer.tools, { "Read", "Write", "Edit", "Bash" })
 	Test.eq(agents.reviewer.skills, { "ponytail:ponytail-review" })
@@ -682,6 +683,14 @@ Test.test("core workflow guards classify direct, chained, quoted and wrapped wri
 		"gh -R owner/repo pr create",
 		"gh pr merge",
 		"gh pr edit",
+		"gh pr close 7",
+		"gh pr reopen 7",
+		"gh pr comment 7 -b x",
+		"gh pr review 7 --approve",
+		"gh pr ready 7",
+		"gh pr --repo owner/repo close 7",
+		"gh pr -R owner/repo merge 7",
+		"gh pr --repo=owner/repo close 7",
 		"true && git push",
 		"false; git commit -m x",
 		"(git commit -m x)",
@@ -702,6 +711,13 @@ Test.test("core workflow guards classify direct, chained, quoted and wrapped wri
 		"git status",
 		"git diff",
 		"gh pr view",
+		"gh pr list",
+		"gh pr status",
+		"gh pr diff 7",
+		"gh pr checks 7",
+		"gh pr --help",
+		"gh pr",
+		"gh pr --repo owner/repo view 7",
 		"rex ls",
 		"rex capture",
 		"rex session rename fix-login",
@@ -713,17 +729,19 @@ Test.test("core workflow guards classify direct, chained, quoted and wrapped wri
 	}) do
 		Test.eq(hooks.decide("implementer", command), nil)
 	end
-	local shipper_reason = "orc: only the shipper role may push or manage pull requests"
+	local main_reason = "orc: pushing or managing a pull request needs the user's explicit approval"
+	local other_reason =
+		"orc: only the main agent may push or manage pull requests, with the user's approval"
 	for _, command in ipairs({
+		"git push",
 		"sh -c 'git commit -m x && git push'",
 		"sh -c 'rex open x; git push'",
 		"sh -c 'git commit -m x; gh pr edit'",
 	}) do
-		assert(hooks.decide("main", command) == shipper_reason, command)
-		assert(hooks.decide("implementer", command) == shipper_reason, command)
+		Test.eq({ hooks.decide("main", command) }, { main_reason, true })
+		Test.eq({ hooks.decide("implementer", command) }, { other_reason })
+		Test.eq({ hooks.decide("general-purpose", command) }, { other_reason })
 	end
-	Test.eq(hooks.decide("shipper", "git push"), nil)
-	Test.eq(hooks.decide("shipper", "sh -c 'git commit -m x && git push'"), nil)
 	Test.eq(hooks.decide("main", "git commit -m x"), nil)
 	Test.eq(hooks.decide("main", "rex run -- git push") ~= nil, true)
 	Test.eq(hooks.decide("reviewer", "rex do action") ~= nil, true)
@@ -777,13 +795,13 @@ Test.test("core workflow guards protect the shared Git stash", function()
 	}) do
 		Test.eq(hooks.decide("implementer", command), nil)
 	end
-	for _, role in ipairs({ "main", "shipper" }) do
+	for _, role in ipairs({ "main", "general-purpose" }) do
 		Test.eq(hooks.decide(role, "git stash"), nil)
 		Test.eq(hooks.decide(role, "git stash pop"), nil)
 	end
 	Test.eq(
 		hooks.decide("main", "sh -c 'git stash; git push'"),
-		"orc: only the shipper role may push or manage pull requests"
+		"orc: pushing or managing a pull request needs the user's explicit approval"
 	)
 end)
 
@@ -839,6 +857,30 @@ Test.test(
 		)
 		Test.eq(rt.decode(denied.out).hookSpecificOutput.permissionDecision, "deny")
 		assert(rt.files["/repo/.orc/signals.jsonl"]:find('"kind":"deny"', 1, true))
+		local signals = rt.files["/repo/.orc/signals.jsonl"]
+		local push = { tool_name = "Bash", tool_input = { command = "git push" } }
+		local asked = rt.decode(hooks.run(rt, "guard", rt.encode(push)).out).hookSpecificOutput
+		Test.eq(
+			{ asked.permissionDecision, asked.permissionDecisionReason },
+			{ "ask", "orc: pushing or managing a pull request needs the user's explicit approval" }
+		)
+		Test.eq(rt.files["/repo/.orc/signals.jsonl"], signals)
+		for _, extra in ipairs({ { turn_id = "codex-turn" }, { permission_mode = "bypassPermissions" } }) do
+			Test.eq(hooks.run(rt, "guard", rt.encode(util.tbl_extend("force", push, extra))).out, "")
+		end
+		Test.eq(rt.files["/repo/.orc/signals.jsonl"], signals)
+		for _, extra in ipairs({
+			{ agent_type = "orc:implementer", turn_id = "codex-turn" },
+			{ agent_type = "orc:implementer" },
+			{ agent_id = "a1" },
+			{ agent_id = "a1", agent_type = "plugin:main" },
+		}) do
+			local case = util.tbl_extend("force", push, extra)
+			Test.eq(
+				rt.decode(hooks.run(rt, "guard", rt.encode(case)).out).hookSpecificOutput.permissionDecision,
+				"deny"
+			)
+		end
 		local background = { command = "npm test", run_in_background = true }
 		for _, agent in ipairs({ "orc:reviewer", "orc:scoper", "orc:comment-sicko" }) do
 			local reason = rt.decode(
@@ -859,7 +901,7 @@ Test.test(
 				hooks.run(
 					rt,
 					"guard",
-					rt.encode({ agent_type = "orc:shipper", tool_input = { cmd = "git push" } })
+					rt.encode({ agent_type = "Explore", tool_input = { cmd = "git push" } })
 				).out
 			).hookSpecificOutput.permissionDecision,
 			"deny"
@@ -2284,7 +2326,13 @@ Test.test(
 		rt.env.ORC = "1"
 		route(rt, { ["git rev-parse --path-format=absolute --git-common-dir"] = result(128) })
 		Test.eq(
-			rt.decode(hooks.run(rt, "guard", '{"tool_input":{"command":"git push"}}').out).hookSpecificOutput.permissionDecision,
+			rt.decode(
+				hooks.run(
+					rt,
+					"guard",
+					'{"agent_type":"general-purpose","tool_input":{"command":"git push"}}'
+				).out
+			).hookSpecificOutput.permissionDecision,
 			"deny"
 		)
 		rt.files["/transcript"] = "{}"
@@ -2412,7 +2460,8 @@ Test.test(
 		})
 		rt.env.ORC = "1"
 		rt.files["/repo/.orc/signals.jsonl"] = '{"existing":true}\n'
-		local denied = hooks.run(rt, "guard", '{"tool_input":{"command":"git push"}}')
+		local denied =
+			hooks.run(rt, "guard", '{"agent_type":"general-purpose","tool_input":{"command":"git push"}}')
 		Test.eq(rt.decode(denied.out).hookSpecificOutput.permissionDecision, "deny")
 		local records = {}
 		for line in rt.files["/repo/.orc/signals.jsonl"]:gmatch("[^\n]+") do
@@ -2421,10 +2470,16 @@ Test.test(
 		Test.eq(#records, 3)
 		Test.eq(records[1], { existing = true })
 		Test.eq(records[2].role, "implementer")
-		Test.eq(records[3].role, "main")
+		Test.eq(records[3].role, "general-purpose")
 		fail_append = true
 		Test.eq(
-			rt.decode(hooks.run(rt, "guard", '{"tool_input":{"command":"git push"}}').out).hookSpecificOutput.permissionDecision,
+			rt.decode(
+				hooks.run(
+					rt,
+					"guard",
+					'{"agent_type":"general-purpose","tool_input":{"command":"git push"}}'
+				).out
+			).hookSpecificOutput.permissionDecision,
 			"deny"
 		)
 	end

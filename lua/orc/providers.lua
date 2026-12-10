@@ -396,15 +396,7 @@ function M.plan(rt, request)
 			model = model or word == "--model" or word:match("^%-%-model=") ~= nil
 		end
 		if not model then
-			local selected = "sonnet"
-			if role == "scoper" then
-				if not elevated then
-					selected = "haiku"
-				end
-			elseif role == "main" or elevated then
-				selected = "opus"
-			end
-			util.list_extend(command, { "--model", selected })
+			util.list_extend(command, { "--model", (role == "main" or elevated) and "opus" or "sonnet" })
 		end
 		if flags.yolo then
 			command[#command + 1] = "--dangerously-skip-permissions"
@@ -424,7 +416,7 @@ function M.plan(rt, request)
 						tools = list(data.tools),
 						-- A missing preloaded skill is skipped with a debug-log warning.
 						skills = data.skills and list(data.skills) or nil,
-						model = (data.name == "implementer" or data.name == "reviewer") and "opus" or "sonnet",
+						model = data.name == "comment-sicko" and "sonnet" or "opus",
 					}
 				end
 			end

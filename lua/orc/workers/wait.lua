@@ -175,13 +175,26 @@ function M.wait_for(rt, record, timeout, until_report, report, reviewable, valid
 						and record.state ~= "exited"
 						and record.state ~= "error"
 					then
-						next_command = "review"
-						answer.next = "after reading the report, inspecting the diff, running checks and no-comments once the worker is idle: orc pane review "
-							.. target
-							.. "; or "
-							.. response.independent_review_hint(record)
+						local ready =
+							"after reading the report, inspecting the diff and running checks (and no-comments if the project uses it) once the worker is idle: "
 						if validation_eligible(record) then
 							answer.validationEligible = true
+							answer.next = ready
+								.. "orc pane validate "
+								.. target
+								.. " --check '<targeted command>', then orc pane close "
+								.. target
+								.. " --validated; when no targeted check proves the agreed result, orc pane review "
+								.. target
+								.. "; if the diff turned risky, "
+								.. response.independent_review_hint(record)
+						else
+							next_command = "review"
+							answer.next = ready
+								.. "orc pane review "
+								.. target
+								.. "; or "
+								.. response.independent_review_hint(record)
 						end
 					elseif done then
 						next_command = "close"

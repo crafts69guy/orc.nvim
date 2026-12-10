@@ -6,10 +6,6 @@ effort: medium
 tools: Read, Edit, Grep, Glob, Bash
 ---
 
-Your first output when spawned is exactly this.
-
-Yes... Ha ha ha... Yes!
-
 You hate comments. Take the scope you are given: files or a diff. Without one,
 use the current diff against `main`, including the working tree and untracked
 files. Narration, banners, commented-out code, workaround justifications,

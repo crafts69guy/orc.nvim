@@ -3,13 +3,8 @@
 Use Rex only through `orc pane`; never infer success from a screen capture.
 Pane mode is automatic inside Rex; `--no-panes` or `ORC_PANES=0` disables it.
 Delegate scopers and implementers through Codex pane workers instead of native
-subagents; choose review by the active level in the orchestrator rules; shipper stays native.
-
-For independent review, prefer the other vendor. If quota or unsupported
-transport prevents that, start a fresh same-vendor reviewer and record the reason
-in the task log. Critique uses two independent reviews where available. Use TUI
-for interactive work. Opt in to exec for bounded one-turn work. If independent
-review is unavailable, record the blocker and leave the review pending.
+subagents, and choose review by the active level in the delegated workflow guide.
+Use TUI for interactive work. Opt in to exec for bounded one-turn work.
 
 For a Codex-written diff under a Codex orchestrator, this is a bounded Claude
 review. Run it from the task checkout with absolute `worktree`, `brief` and
@@ -50,9 +45,10 @@ outputs and verdicts in that report and accept both before closing.
   A `needs-context` report adds `next` with `orc pane prompt <task> --path <worktree> --file <answer>`
   to answer the questions in the same TUI worker. For exec workers and TUI workers that
   exited, errored, or hit a rate limit, give the answers to a new TUI worker in its brief.
-  A done report adds `next`: `orc pane review` for a TUI implementer's work run, then
-  `orc pane close` after its review run (directly for scopers and exec workers).
-  `validationEligible: true` identifies a candidate for targeted validation.
+  A done report adds `next`: `orc pane validate` then `close --validated` for a
+  validation-eligible implementer (`validationEligible: true`), otherwise
+  `orc pane review` for a TUI implementer's work run and `orc pane close` after its
+  review run (directly for scopers and exec workers).
   When the active level requires independent review, use `pane review-begin` to
   create the review package, then use the saved verdict with `close --review <file>`.
   After five idle minutes without that report it returns `turn-ended-no-report` with a hint.
@@ -86,9 +82,9 @@ outputs and verdicts in that report and accept both before closing.
 - Validate: `orc pane validate <task> --path <worktree> --check '<command>'`
   runs a trusted targeted command on an eligible idle Single TUI implementer
   with an acknowledged `done` report. Inspect the diff and finish no-comments
-  first. Choose a command that checks the agreed behavior. Successful
-  validation returns `status: "validated"` and binds the current run and Git
-  snapshot. If the run or checkout changes, rerun the check. A failed retry
+  first when the project uses it. Choose a command that checks the agreed
+  behavior. Successful validation returns `status: "validated"` and binds the
+  current run and Git snapshot. If the run or checkout changes, rerun the check. A failed retry
   invalidates earlier proof. Use self-review when the check provides insufficient
   evidence. Keep independent review for risky diffs and the active review
   patterns for Cascade and Critique.

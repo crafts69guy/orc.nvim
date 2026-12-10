@@ -7,7 +7,8 @@ uncalled nested function remain visible as uncovered.
 
 The three thresholds are independent and are each at least 90%. They are a
 tripwire for untested modules, not a target; test quality is judged by the red
-and mutation evidence in [test-discipline](../skills/test-discipline/SKILL.md).
+evidence in [test-discipline](../skills/test-discipline/SKILL.md) and, for risky
+tasks, the orchestrator's own mutant.
 The metrics:
 
 - **Lines:** original source lines containing executable statement sites. Several

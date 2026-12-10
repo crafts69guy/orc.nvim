@@ -13,6 +13,9 @@ integration.
   edit another task's files.
 - Documentation and exported Lua interfaces need LuaLS annotations.
 - Markdown is canonical for roles, rules and skills.
+- Comments: write none outside the [no-comments](skills/no-comments/SKILL.md)
+  exceptions, even where Ponytail asks for why-comments or `shortcut:` notes.
+  Run no-comments on delegated diffs before model review.
 - Before finishing, run the checks for your tier in
   [development](docs/development.md#validation).
 

@@ -342,7 +342,7 @@ Test.test("providers scopers are read-only with role-specific Claude models", fu
 					Test.eq(util.list_slice(spec.argv, 7, 10), codex_policy)
 					Test.eq(spec.argv[#spec.argv], "scope this")
 				else
-					Test.eq(options(spec.argv, "--model"), level == "default" and "haiku" or "sonnet")
+					Test.eq(options(spec.argv, "--model"), level == "default" and "sonnet" or "opus")
 					Test.eq(options(spec.argv, "--disallowedTools"), "Edit,Write,NotebookEdit")
 					-- The variadic tool list must be closed by an option before the prompt.
 					Test.eq(options(spec.argv, "Edit,Write,NotebookEdit"), "--plugin-dir")
@@ -367,9 +367,10 @@ Test.test(
 	"providers max matches high Claude routing and preserves native model overrides",
 	function()
 		fixture(function(rt, state)
-			state.lists =
-				{ ["/plugin/agents"] = { "implementer.md", "reviewer.md", "scoper.md", "shipper.md" } }
-			for _, name in ipairs({ "implementer", "reviewer", "scoper", "shipper" }) do
+			state.lists = {
+				["/plugin/agents"] = { "implementer.md", "reviewer.md", "scoper.md", "comment-sicko.md" },
+			}
+			for _, name in ipairs({ "implementer", "reviewer", "scoper", "comment-sicko" }) do
 				state.files["/plugin/agents/" .. name .. ".md"] = "---\nname: "
 					.. name
 					.. "\ndescription: role\n---\nBody"
@@ -378,13 +379,13 @@ Test.test(
 				rt.env.ORC_LEVEL = level
 				for _, role in ipairs({ "main", "implementer", "scoper" }) do
 					local spec = providers.plan(rt, { kind = "claude", role = role })
-					Test.eq(options(spec.argv, "--model"), role == "scoper" and "sonnet" or "opus")
+					Test.eq(options(spec.argv, "--model"), "opus")
 					if role == "main" then
 						local agents = rt.decode(options(spec.argv, "--agents"))
 						Test.eq(agents.implementer.model, "opus")
 						Test.eq(agents.reviewer.model, "opus")
-						Test.eq(agents.scoper.model, "sonnet")
-						Test.eq(agents.shipper.model, "sonnet")
+						Test.eq(agents.scoper.model, "opus")
+						Test.eq(agents["comment-sicko"].model, "sonnet")
 					end
 					local native =
 						providers.plan(rt, { kind = "claude", role = role, args = { "--model", "custom" } })

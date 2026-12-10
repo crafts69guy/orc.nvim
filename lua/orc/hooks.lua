@@ -85,10 +85,13 @@ local function command_kind(tokens, depth)
 			["-R"] = true,
 			["--repo"] = true,
 		}
-		index = index + 1
-		while tokens[index] and tokens[index]:sub(1, 1) == "-" do
-			index = index + (value_options[tokens[index]] and 2 or 1)
+		local function skip_options(position)
+			while tokens[position] and tokens[position]:sub(1, 1) == "-" do
+				position = position + (value_options[tokens[position]] and 2 or 1)
+			end
+			return position
 		end
+		index = skip_options(index + 1)
 		local verb = tokens[index]
 		if executable == "git" and (verb == "commit" or verb == "push") then
 			return verb
@@ -98,8 +101,9 @@ local function command_kind(tokens, depth)
 				return "stash"
 			end
 		elseif executable == "gh" and verb == "pr" then
-			local action = tokens[index + 1]
-			if action == "create" or action == "merge" or action == "edit" then
+			local action = tokens[skip_options(index + 1)]
+			local readonly = { view = true, list = true, status = true, diff = true, checks = true }
+			if action and not readonly[action] then
 				return "pr"
 			end
 		end
@@ -145,17 +149,22 @@ local function command_kind(tokens, depth)
 end
 
 ---Apply workflow role restrictions, including shell and Rex command wrappers.
+---Push and pull request commands need the user: the main agent may ask for approval
+---(in Codex and bypass mode the harness decides); every other role is denied.
 ---@param role string
 ---@param command? string
----@return string? deny_reason
+---@return string? reason Why the command is denied or needs the user's approval.
+---@return boolean? approvable True when the user may approve the command instead.
 function M.decide(role, command)
 	if type(command) ~= "string" then
 		return nil
 	end
 	for _, segment in ipairs(words(command)) do
 		local kind = command_kind(segment, 0)
-		if (kind == "push" or kind == "pr") and role ~= "shipper" then
-			return "orc: only the shipper role may push or manage pull requests"
+		if (kind == "push" or kind == "pr") and role == "main" then
+			return "orc: pushing or managing a pull request needs the user's explicit approval", true
+		elseif kind == "push" or kind == "pr" then
+			return "orc: only the main agent may push or manage pull requests, with the user's approval"
 		elseif kind == "stash" and restricted[role] then
 			return "orc: git stash is shared by every worktree; copy files aside and use git checkout HEAD -- <file> instead"
 		elseif
@@ -360,7 +369,7 @@ function M.context(rt, cwd)
 			"Level max (Critique) requires deterministic checks first. Give every substantial diff two independent reviews in parallel. Prefer different vendors when available. Merge findings into one follow-up for the same implementer."
 	else
 		text[#text + 1] =
-			"Level default (Single) uses one implementer per task. Run deterministic checks first. Use independent review for risky diffs (security, concurrency, migrations, public APIs, fund safety). Prefer cross-vendor review and follow the delegated guide for fallback."
+			"Level default (Single): when you delegate, use one implementer per task. Run deterministic checks first. Use independent review for risky diffs (security, concurrency, migrations, public APIs, fund safety). Prefer cross-vendor review and follow the delegated guide for fallback."
 	end
 	local flag = require("orc.inkdrop").flag(rt, cwd)
 	if flag then
@@ -380,12 +389,13 @@ local function token_number(value)
 end
 
 local function context_warning(rt, payload)
-	if (rt.env.ORC_ROLE and rt.env.ORC_ROLE ~= "") or rt.env.ORC_CONTEXT_WARN == "0" then
-		return nil
-	end
 	local threshold = tonumber(rt.env.ORC_CONTEXT_WARN)
-	if not token_number(threshold) or threshold == 0 then
-		threshold = 200000
+	if
+		(rt.env.ORC_ROLE and rt.env.ORC_ROLE ~= "")
+		or not token_number(threshold)
+		or threshold == 0
+	then
+		return nil
 	end
 	local path = payload.transcript_path
 	if type(path) ~= "string" or path == "" then
@@ -455,6 +465,9 @@ function M.run(rt, event, input)
 		return require("orc.workers").event(rt, payload)
 	end
 	local role = restricted[rt.env.ORC_ROLE] and rt.env.ORC_ROLE or M.role(payload.agent_type)
+	if role == "main" and payload.agent_id ~= nil then
+		role = "subagent"
+	end
 	local output
 	if event == "context" then
 		output = context_warning(rt, payload)
@@ -471,18 +484,27 @@ function M.run(rt, event, input)
 			{ hookSpecificOutput = { hookEventName = "SessionStart", additionalContext = context } }
 	elseif event == "guard" then
 		local tool = payload.tool_input or {}
-		local reason = M.decide(role, tool.command or tool.cmd)
+		local reason, approvable = M.decide(role, tool.command or tool.cmd)
+		-- Codex (its payload carries turn_id) rejects "ask" and bypassPermissions may skip it: the harness decides there.
+		if
+			approvable and (payload.turn_id ~= nil or payload.permission_mode == "bypassPermissions")
+		then
+			reason = nil
+		end
 		if not reason and foreground[role] and tool.run_in_background then
 			reason = "orc: "
 				.. role
 				.. " must not start background commands; run it in the foreground or name it for the orchestrator"
 		end
 		if reason then
-			signal(rt, "deny", role, reason)
+			local ask = approvable
+			if not ask then
+				signal(rt, "deny", role, reason)
+			end
 			output = {
 				hookSpecificOutput = {
 					hookEventName = "PreToolUse",
-					permissionDecision = "deny",
+					permissionDecision = ask and "ask" or "deny",
 					permissionDecisionReason = reason,
 				},
 			}

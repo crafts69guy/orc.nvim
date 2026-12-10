@@ -1019,7 +1019,7 @@ Test.test(
 		Test.eq(response.result.evidence, true)
 		assert(
 			response.result.next:find(
-				"no-comments once the worker is idle: orc pane review task --path '",
+				"no-comments if the project uses it) once the worker is idle: orc pane review task --path '",
 				1,
 				true
 			)
@@ -2118,7 +2118,7 @@ Test.test(
 				Test.eq(response.result.closed, {})
 				Test.eq(response.result.skipped[1].task, "task")
 				local reason = case.unreviewed
-						and "no done self-review for this implementer; run no-comments on the current diff, then orc pane review task"
+						and "no done self-review for this implementer; run no-comments if the project uses it, then orc pane review task"
 					or "no completed report"
 				assert(response.result.skipped[1].reason:find(reason, 1, true), reason)
 				Test.eq(#state.closed, 0)
@@ -2826,7 +2826,7 @@ Test.test("workers close verifies process server and recorded block rather than 
 	Test.eq({ refused.code, refused.result.status }, { 1, "not-reviewed" })
 	assert(
 		refused.result.stderr:find(
-			"no done self-review for this implementer; run no-comments on the current diff, then orc pane review task --path '",
+			"no done self-review for this implementer; run no-comments if the project uses it, then orc pane review task --path '",
 			1,
 			true
 		)
@@ -4892,7 +4892,22 @@ Test.test("workers validation records command success and requires explicit clos
 	local _, state = validation_fixture()
 	local info = state.run("wait").result
 	Test.eq(info.validationEligible, true)
-	assert(info.next:find("orc pane review task", 1, true))
+	assert(info.next:find("orc pane validate task", 1, true))
+	assert(
+		info.next:find(
+			"--validated; when no targeted check proves the agreed result, orc pane review task",
+			1,
+			true
+		)
+	)
+	assert(
+		info.next:find(
+			"; if the diff turned risky, run no-comments if the project uses it, then orc pane review-begin task",
+			1,
+			true
+		)
+	)
+	Test.eq(info.nextArgv, nil)
 	local checked = state.run("validate", { "--check", "trusted check" })
 	Test.eq(
 		{ checked.code, checked.result.status, checked.result.output },

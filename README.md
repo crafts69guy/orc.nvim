@@ -86,8 +86,9 @@ After `orc update` changes hooks, re-trust them in Codex's `/hooks` before
 workers can be acknowledged.
 
 The `UserPromptSubmit` context hook warns the main agent when the latest input
-usage reaches `ORC_CONTEXT_WARN` tokens (default `200000`; `0` disables it;
-invalid values use the default). It reads only the last 512 KiB of a Claude
+usage reaches `ORC_CONTEXT_WARN` tokens. It is off unless that variable sets a
+positive threshold: a fixed default would be too early for a large context window
+and never reached in a small one. It reads only the last 512 KiB of a Claude
 transcript or Codex rollout and ignores sidechains and workers (`ORC_ROLE` set).
 At task boundaries, log progress in `.scratch/<feature>/log.md`, then `/clear`
 and resume from the plan and log; use `/compact <focus>` mid-task.
@@ -135,7 +136,7 @@ and quote verification. Orc runs on LuaJIT independently of those helpers.
 | `orc pane review <task> --path <dir> [--skill ponytail-review\|ponytail-audit] [--target <range\|paths>]` | Send an idle TUI worker a read-only review of its uncommitted diff (else `<base>...HEAD`). `pane wait` reports whether the checkout changed. Recheck fix-round paths with `--target` unless a new risky area requires independent review. |
 | `orc pane review-begin <task> --path <dir> --review <new-file> [--prompt <file>]` | Pin the current run and write its review package to `<new-file>.diff`. The JSON result gives the absolute `package` path. The checkout must have changes or task commits. Pass `--prompt` to check the reviewer prompt for wording that pre-judges findings. Save the verdict at `--review` and pass that path to `pane close --review` after accepting it. |
 | `orc pane validate <task> --path <dir> --check '<cmd>'` | Run a trusted targeted check with `sh -c` in the checkout of an idle Single TUI implementer started with `--risk non-risky`. A successful check authorizes `close --validated` for the same run and Git fingerprint. |
-| `orc pane wait ... --until report` | Wait for a matching report, user-action block, exit/error, missing ACK or report, stall, or timeout. A done report may provide a `next` hint with its primary command in `nextArgv`. The hint may be accompanied by `validationEligible`. Follows new runs and lists replaced ones in `previousRuns`. Failures return `state: "wait-failed"` with a `hint`. |
+| `orc pane wait ... --until report` | Wait for a matching report, user-action block, exit/error, missing ACK or report, stall, or timeout. A done report may provide a `next` hint with its primary command in `nextArgv`. With `validationEligible`, the hint names `pane validate` and omits `nextArgv`, since the check command is input. Follows new runs and lists replaced ones in `previousRuns`. Failures return `state: "wait-failed"` with a `hint`. |
 | `orc pane pause <task> --path <dir>` | Interrupt a working TUI worker with Esc (or record a manual Esc); resume with `orc pane prompt` |
 | `orc gate [--label <name>] [--log <file>] [--timing] -- <cmd...>` | Serialize heavy commands across the machine, stream output, and optionally record logs or emit queue and command timing |
 | `orc status --json` | Feature/task/worker snapshot with warnings for shared stash entries, unclaimed task worktrees, and features ready to archive. Also usable outside Rex. |
@@ -157,7 +158,7 @@ Choose `--level default|high|max` (or `ORC_LEVEL`; the flag wins):
 
 | Level | Routing after deterministic checks |
 | --- | --- |
-| `default` (Single) | For explicitly non-risky TUI work, accept sufficient targeted evidence after diff inspection and the comment pass. Use pane self-review when that evidence is insufficient. Use independent review for security, concurrency, migrations, public APIs or fund safety. |
+| `default` (Single) | For explicitly non-risky TUI work, accept a targeted check of the agreed result after diff inspection (`pane validate`, then `close --validated`). Use pane self-review only when no targeted check proves the result. Use independent review for security, concurrency, migrations, public APIs or fund safety. |
 | `high` (Cascade) | Escalate kind or Claude model after a failed review round; record why |
 | `max` (Critique) | Two independent reviews in parallel where available for every substantial diff, with one combined follow-up to the same implementer. |
 
@@ -177,8 +178,11 @@ reproducible bug fix or new check failing before the change and passing after.
 When a fix round leaves its finding open, the orchestrator records the shared
 assumption of the failed fixes and checks it before the next attempt.
 
-Before any model review of a delegated diff, once the worker is idle, the orchestrator
-follows the `no-comments` skill (explicit only, never invoked implicitly), which runs
+Roles follow the project's comment rules and otherwise match the surrounding
+code's comment density, naming and idiom. A project opts in to the `no-comments`
+skill through its own instructions, as this repository's `AGENTS.md` does. Then,
+before any model review of a delegated diff, once the worker is idle, the
+orchestrator follows that skill (explicit only, never invoked implicitly), which runs
 the `comment-sicko` role with fresh context. It deletes every comment in scope except
 legal or license headers; non-obvious behavior forced by an external dependency,
 platform, vendor or protocol we cannot reshape; `prettier-ignore` and
@@ -187,8 +191,7 @@ doc comments that define a public API contract; LuaLS type annotations; and issu
 or RFC links that explain a constraint code cannot express. It flags our own
 surprising code `MUST KILL` for a rename, extraction or type instead of prose. The
 orchestrator merges accepted flags with the review findings into one follow-up and
-offers to encode claimed constraints as checks. Roles write no comments outside these
-exceptions; this overrides Ponytail's why-comments and `shortcut:` notes.
+offers to encode claimed constraints as checks.
 
 For `.ts` and `.tsx` work, orc ships pstack's `typescript-best-practices` skill with
 its `principle-type-system-discipline` and `principle-boundary-discipline` skills.
@@ -200,13 +203,15 @@ for tasks that touch `.ts` or `.tsx` files, and `orc pane review` adds it. See
 
 Every implementer brief and review prompt names orc's explicit-only
 [test-discipline](skills/test-discipline/SKILL.md) skill: protect existing tests,
-red before green, brief edge cases, a bounded mutation probe, deterministic tests,
-property tests and coverage as a diagnostic. The orchestrator reruns one red claim
-itself. Its JavaScript and TypeScript section adapts fast-check's
-`javascript-testing-expert` skill. When the root `package.json` lists no
+red before green, brief edge cases, deterministic tests, property tests and
+coverage as a diagnostic. For a risky task the orchestrator reruns one red claim
+and tries one mutant of its own; workers do not run mutation probes. The skill's
+JavaScript and TypeScript section adapts fast-check's `javascript-testing-expert`
+skill. When the root `package.json` lists no
 `fast-check`, session context asks the orchestrator to recommend the library once;
 it installs it only with the user's approval. The upstream skill is not recommended
-because it asks for test comments and self-installs packages, against orc's rules.
+because it self-installs packages and asks for test comments whatever the project's
+comment rules say.
 
 Tasks that change browser UI also name the explicit-only
 [ui-verification](skills/ui-verification/SKILL.md) skill. It drives the page with ego
@@ -242,7 +247,7 @@ and starting a new worker; the saved thread ID is diagnostic metadata, not an
 automatic resume. Workers never answer approvals.
 
 In pane mode, scopers and implementers use pane workers (Codex by default).
-Independent review follows the vendor preference above and shippers stay native.
+Independent review follows the vendor preference above.
 For one task add `--here --path <checkout>` and leave the checkout to its
 implementer. Starting, closing, or pruning `--here` workers arranges the
 orchestrator and its tiled orc workers in an equal grid. If the tiled layer
@@ -321,7 +326,9 @@ is omitted if no child completion was observed. `exitCode` is included when the
 gate has one. This summary is separate from child output and the `--log` file.
 
 **Safety defaults:** permission bypass is explicit (`--yolo`), never the default.
-Workers must not commit or push. A terminal's `done` indicator is not validation —
+Workers must not commit or push. The main agent pushes or manages pull requests
+only when the user asks: the guard asks for approval in Claude, and in Codex and
+under `--yolo` the harness's own permissions decide. A terminal's `done` indicator is not validation —
 review the diff and rerun checks before accepting a task.
 
 ## Terminal workflow

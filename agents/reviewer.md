@@ -18,8 +18,7 @@ When the diff adds or changes tests, check them against the `test-discipline`
 skill file named in the brief or review prompt.
 For UI changes, check the reported evidence against the `ui-verification` skill file
 named in the brief or review prompt.
-Follow the project's style rules. Never ask for comments outside the `comment-sicko`
-exceptions. Apply the ponytail-review skill's method and
+Follow the project's style and comment rules. Apply the ponytail-review skill's method and
 report format when it is available: Claude preloads `ponytail:ponytail-review`, or
 loads it with the Skill tool when it is listed but was not preloaded; Codex runs
 `$ponytail-review`. Without the skill, review with this checklist. This role's

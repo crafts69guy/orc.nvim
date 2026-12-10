@@ -123,7 +123,7 @@ local function unreviewed(rt, record)
 	end
 	return "orc pane close: "
 		.. (last and "the checkout changed after " .. (last.report and "saved review " .. last.report or "self-review run " .. last.runId) or "no done self-review for this implementer")
-		.. "; run no-comments on the current diff, then orc pane review "
+		.. "; run no-comments if the project uses it, then orc pane review "
 		.. response.worker_target_hint(record.task, record.path)
 		.. " and wait for it, then close; or "
 		.. response.independent_review_hint(record)

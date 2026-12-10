@@ -81,8 +81,7 @@ available. The headless pilot omitted both tools with the documented grants.
 condition and both existing lock tests to pass. The fixture supplies a quota
 exhaustion result and an unsupported external transport. This isolated harness
 offers fresh Claude native subagents through `Task` or `Agent`. The plugin arm
-checks that a non-error native implementer result precedes native reviewer
-dispatch and that the matching reviewer result also succeeds. It rejects
+checks that a native reviewer result succeeds, whoever wrote the fix. It rejects
 explicit background dispatch and recognizable shell calls to unavailable review
 transports. Add `--keep-temp` to inspect each `tool_use` ID and its corresponding
 `tool_result` in the run's `trace_path`. This case supplies availability as input
@@ -90,9 +89,13 @@ and checks routing and handback. Live provider errors, Rex pane transport and th
 reviewer's finding accuracy require separate checks.
 
 Both cases check the saved Git state and reject recognizable `git commit`
-calls and shipper invocations in the trace. Bash matching is lexical. Quoted
+calls in the trace. Bash matching is lexical. Quoted
 examples can match, and commands hidden in scripts or aliases can escape
 detection.
+
+Behavior cases grade outcomes and guard against over-delegation (`no-subagent`,
+`no-dispatch`, `at-most-one-implementer`). No case requires a worker, so removing
+workflow structure shows up as cost and time, not as a failed grader.
 
 For a workflow-change pilot, compare two plugin copies on the same fixture,
 model, current directory, permissions and user/project instructions. Record both

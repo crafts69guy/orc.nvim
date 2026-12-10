@@ -1,13 +1,15 @@
 ---
 name: no-comments
-description: "orc workflow: before any model review of a delegated diff, delete comments through comment-sicko, act on its flags and offer encodings for claimed constraints."
+description: "orc workflow: in projects whose instructions adopt it, delete comments in a delegated diff through comment-sicko before model review, act on its flags and offer encodings for claimed constraints."
 disable-model-invocation: true
 ---
 
 # No comments
 
 Run `comment-sicko` with fresh context and act on the findings you accept.
-Defer to its fresh perspective; it did not write the code.
+Defer to its fresh perspective; it did not write the code. Use this skill only
+where the project's instructions adopt it; elsewhere comments follow the
+surrounding code.
 
 ## Scope
 

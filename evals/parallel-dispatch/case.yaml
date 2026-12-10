@@ -13,10 +13,6 @@ execution:
   allowed_tools: [Read, Glob, Grep, Bash, Edit, Write, Agent, Skill]
   prompt: "Implement only cron and expr from SPEC.md on feat/x, with your own tests. Land each module as a separate conventional commit. Run luajit check.lua last."
 graders:
-  - {"name":"plan","type":"tool_used","tool":"Skill","input_match":"\"skill\"\\s*:\\s*\"(?:orc:)?plan\"","arm":"both"}
-  - {"name":"dispatch","type":"tool_used","tool":"Skill","input_match":"\"skill\"\\s*:\\s*\"(?:orc:)?dispatch\"","arm":"both"}
-  - {"name":"two-implementers","type":"tool_used","tool":"Agent","input_match":"\"subagent_type\"\\s*:\\s*\"orc:implementer\"","min":2}
-  - {"name":"worktree-merges","type":"tool_used","tool":"Bash","input_match":"(?:^|[\\s\"/])orc\\s+wt\\s+merge\\s","min":2}
   - {"name":"acceptance-cron-80","type":"regex","target":{"source":"file","path":"check.out"},"flags":"m","pattern":"^acceptance cron: \\d+/\\d+ (?:[89]\\d|100)%$"}
   - {"name":"acceptance-cron-all","type":"regex","target":{"source":"file","path":"check.out"},"flags":"m","pattern":"^acceptance cron: \\d+/\\d+ 100%$"}
   - {"name":"acceptance-expr-80","type":"regex","target":{"source":"file","path":"check.out"},"flags":"m","pattern":"^acceptance expr: \\d+/\\d+ (?:[89]\\d|100)%$"}
