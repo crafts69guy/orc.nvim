@@ -1585,6 +1585,40 @@ Test.test("core doctor accepts main checkout trust without per-worktree entries"
 	Test.eq(doctor_checks(rt)["codex-worktrees"].status, "warn")
 end)
 
+Test.test("core doctor compares trusted Codex plugin contents with the installed cache", function()
+	local rt = trusted_doctor()
+	local cache = "/codex/plugins/cache/orc-nvim/orc/0.3.2/"
+	rt.files[cache .. ".git/index"] = "ref"
+	rt.files[cache .. "hooks/hooks.json"] = "{}"
+	rt.files[cache .. "py/__pycache__/x"] = "z"
+	rt.files[cache .. "py/m.pyc"] = "p"
+	rt.files[cache .. "py/main.py"] = "code"
+	rt.files[cache .. "$HOME.txt"] = "h"
+	rt.files["/codex/plugins/cache/orc-nvim/orc/.DS_Store"] = "finder"
+	rt.files["/codex/plugins/cache/orc-nvim/orc/README.txt"] = "note"
+	local fingerprint = "sha256:7ddd983f1f5cff9a6272e98766a29029b3de70a8fb64e91fafa2fd5596c5a893"
+	local config = rt.files["/codex/config.toml"]
+	local function check(hash)
+		rt.files["/codex/config.toml"] = config:gsub(
+			'(trusted_hash = "session")',
+			'%1\ntrusted_content_hash = "' .. hash .. '"'
+		) .. '[hooks.state."orc@orc-nvim:hooks/hooks.json:session_end:0:0"]\ntrusted_content_hash = "old"\n'
+		return doctor_checks(rt)["codex-hooks"]
+	end
+	Test.eq(check(fingerprint).status, "pass")
+	Test.eq(check("sha256:old").detail, "orc plugin cache changed since hook trust: session_start")
+	rt.files[cache .. ".git/index"] = "refreshed"
+	Test.eq(check(fingerprint).status, "warn")
+	rt.files["/codex/plugins/cache/orc-nvim/orc/0.3.1/README.md"] = "old"
+	Test.eq(check(fingerprint).status, "pass")
+	local list = rt.list
+	rt.list = function(path)
+		assert(path ~= "/codex/plugins/cache/orc-nvim/orc", "ENOTDIR: not a directory")
+		return list(path)
+	end
+	Test.eq(check("sha256:old").status, "pass")
+end)
+
 Test.test("core doctor reports unknown Codex config location without HOME or CODEX_HOME", function()
 	local rt = trusted_doctor()
 	rt.env.HOME, rt.env.CODEX_HOME = nil, nil
@@ -1681,6 +1715,59 @@ Test.test("core update pulls the clone each orc marketplace installs from", func
 		Test.eq({ ran.code, pulls, updated }, { case.code, case.pulls, case.updated })
 		assert(case.status == "" or ran.err:find("dirty checkout: /clone", 1, true))
 	end
+end)
+
+Test.test("core update removes Git metadata from real Codex plugin cache versions only", function()
+	local real = runtime.new()
+	local home = assert(uv.fs_mkdtemp(real.path(os.getenv("TMPDIR") or "/tmp", "orc-codex-XXXXXX")))
+	home = assert(uv.fs_realpath(home))
+	local cache = real.path(home, "plugins", "cache", "orc-nvim", "orc")
+	local outside = real.path(home, "checkout")
+	for _, dir in ipairs({ cache .. "/0.3.2/.git/refs", outside .. "/.git" }) do
+		real.mkdir(dir)
+	end
+	real.write(cache .. "/0.3.2/.git/index", "index")
+	real.write(cache .. "/0.3.2/README.md", "readme")
+	real.write(outside .. "/.git/index", "keep")
+	real.write(cache .. "/.DS_Store", "finder")
+	real.write(cache .. "/manual backup/.git/index", "keep")
+	assert(uv.fs_symlink(outside, cache .. "/linked"))
+	local rt = fake()
+	rt.env.CODEX_HOME = home
+	rt.list, rt.remove = real.list, real.remove
+	local codes = { add = 0 }
+	route(rt, {
+		["codex plugin marketplace list --json"] = result(0, '{"marketplaces":[{"name":"orc-nvim"}]}'),
+		["codex plugin add orc@orc-nvim"] = function()
+			return result(codes.add)
+		end,
+	})
+	codes.add = 1
+	Test.eq(cli.run(rt, { "update" }).code, 1)
+	Test.eq(real.exists(cache .. "/0.3.2/.git/index"), true)
+	codes.add = 0
+	Test.eq(cli.run(rt, { "update" }).code, 0)
+	Test.eq(real.exists(cache .. "/0.3.2/.git"), false)
+	Test.eq(real.read(cache .. "/0.3.2/README.md"), "readme")
+	Test.eq(real.read(outside .. "/.git/index"), "keep")
+	Test.eq(real.read(cache .. "/manual backup/.git/index"), "keep")
+	local redirected = real.path(home, "redirected")
+	real.mkdir(real.path(outside, "0.3.2", ".git"))
+	real.mkdir(real.path(redirected, ".codex", "plugins", "cache", "orc-nvim"))
+	assert(
+		uv.fs_symlink(outside, real.path(redirected, ".codex", "plugins", "cache", "orc-nvim", "orc"))
+	)
+	rt.env.CODEX_HOME, rt.env.HOME = "", redirected
+	Test.eq(cli.run(rt, { "update" }).code, 0)
+	Test.eq(real.exists(real.path(outside, "0.3.2", ".git")), true)
+	rt.env.CODEX_HOME = home
+	real.mkdir(cache .. "/0.3.2/.git")
+	rt.remove = function()
+		error("EACCES: permission denied", 0)
+	end
+	local failed = cli.run(rt, { "update" })
+	Test.eq({ failed.code, failed.err }, { 1, "orc update: EACCES: permission denied\n" })
+	real.remove(home)
 end)
 
 Test.test("core update refreshes every Claude scope that has orc installed", function()

@@ -83,7 +83,12 @@ relying on hook-driven automation. `orc update` fast-forwards its own clean
 checkout and each local marketplace checkout orc installs from, then updates the
 installed plugins in every Claude scope (user, project or local) that has orc.
 After `orc update` changes hooks, re-trust them in Codex's `/hooks` before
-workers can be acknowledged.
+workers can be acknowledged. Codex approves a plugin hook together with a
+fingerprint of every file in the installed plugin cache and re-checks it on each
+run, so any change there, such as a Git command refreshing `.git/index`, asks for
+approval again. `orc update` therefore removes `.git` from the Codex cache after
+`codex plugin add`, and `orc doctor` warns when the cache no longer matches the
+trusted fingerprint.
 
 The `UserPromptSubmit` context hook warns the main agent when the latest input
 usage reaches `ORC_CONTEXT_WARN` tokens. It is off unless that variable sets a

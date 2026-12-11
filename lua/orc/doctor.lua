@@ -19,28 +19,88 @@ local function trust_sections(config)
 	return sections
 end
 
-local function codex_hooks(rt, sections, add)
+local function u64(n)
+	local bytes = {}
+	for i = 1, 8 do
+		bytes[i] = string.char(n % 256)
+		n = math.floor(n / 256)
+	end
+	return table.concat(bytes)
+end
+
+local function plugin_fingerprint(rt, root)
+	local parts = { "codex-plugin-bundle-v1" }
+	local function visit(relative)
+		local name = relative:match("[^/]+$")
+		if
+			name
+			and (
+				name == "__pycache__"
+				or name == ".venv"
+				or name:match("%.pyc$")
+				or name:match("%.egg%-info$")
+			)
+		then
+			return
+		end
+		local path = relative == "" and root or root .. "/" .. relative
+		parts[#parts + 1] = u64(#relative) .. relative
+		local data = rt.read(path)
+		if data then
+			parts[#parts + 1] = "file" .. u64(#data) .. data
+		else
+			parts[#parts + 1] = "directory"
+			for _, child in ipairs(rt.list(path)) do
+				visit(relative == "" and child or relative .. "/" .. child)
+			end
+		end
+	end
+	visit("")
+	return "sha256:" .. require("orc.codec").sha256(table.concat(parts))
+end
+
+local function codex_hooks(rt, home, sections, add)
 	local ok, manifest = pcall(rt.decode, rt.read(rt.path(rt.root, "hooks", "hooks.json")) or "")
 	if not ok or type(manifest) ~= "table" or type(manifest.hooks) ~= "table" then
 		add("codex-hooks", "info", "hook manifest unavailable")
 		return
 	end
-	local missing = {}
+	local missing, stale = {}, {}
+	local cache = home:gsub("/$", "") .. "/plugins/cache/orc-nvim/orc"
+	local versions, fingerprint = {}, nil
+	local listed, entries = pcall(rt.list, cache)
+	for _, version in ipairs(listed and entries or {}) do
+		if version:match("^%w[%w%._%+%-]*$") and not rt.read(cache .. "/" .. version) then
+			versions[#versions + 1] = version
+		end
+	end
 	for event in pairs(manifest.hooks) do
 		local name = event:gsub("(%l)(%u)", "%1_%2"):lower()
 		local header = '[hooks.state."orc@orc-nvim:hooks/hooks.json:' .. name .. ':0:0"]'
 		local section = sections[header] or {}
-		-- shortcut: hash validity is not verified; compare hook contents if stale trust becomes diagnosable.
 		if not section.trusted_hash or section.trusted_hash == "" then
 			missing[#missing + 1] = name
+		elseif section.trusted_content_hash and #versions == 1 then
+			fingerprint = fingerprint or plugin_fingerprint(rt, cache .. "/" .. versions[1])
+			if section.trusted_content_hash ~= fingerprint then
+				stale[#stale + 1] = name
+			end
 		end
 	end
 	table.sort(missing)
+	table.sort(stale)
 	if #missing > 0 then
 		add(
 			"codex-hooks",
 			"warn",
 			"missing hook trust: " .. table.concat(missing, ", "),
+			"open Codex, run /hooks and trust orc hooks"
+		)
+	elseif #stale > 0 then
+		add(
+			"codex-hooks",
+			"warn",
+			"orc plugin cache changed since hook trust: " .. table.concat(stale, ", "),
 			"open Codex, run /hooks and trust orc hooks"
 		)
 	else
@@ -200,7 +260,7 @@ function M.collect(rt)
 			local sections
 			if config then
 				sections = trust_sections(config)
-				codex_hooks(rt, sections, add)
+				codex_hooks(rt, home, sections, add)
 			else
 				add("codex-hooks", "info", "Codex config missing or unreadable: " .. home)
 			end

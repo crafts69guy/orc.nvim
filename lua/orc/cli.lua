@@ -141,6 +141,26 @@ local function claude_updates(rt)
 	return #updates > 0 and updates or { { argv = { "claude", "plugin", "update", "orc@orc-nvim" } } }
 end
 
+local function trim_codex_cache(rt)
+	local home = rt.env.CODEX_HOME ~= "" and rt.env.CODEX_HOME
+		or rt.env.HOME and rt.env.HOME ~= "" and rt.env.HOME .. "/.codex"
+	home = home and uv.fs_realpath(home)
+	local cache = home and home:gsub("/$", "") .. "/plugins/cache/orc-nvim/orc"
+	local errors = ""
+	if not cache or uv.fs_realpath(cache) ~= cache then
+		return errors
+	end
+	for _, version in ipairs(rt.list(cache)) do
+		local dir = cache .. "/" .. version
+		local stat = uv.fs_lstat(dir)
+		if version:match("^%w[%w%._%+%-]*$") and stat and stat.type == "directory" then
+			local ok, err = pcall(rt.remove, dir .. "/.git")
+			errors = ok and errors or errors .. "orc update: " .. tostring(err) .. "\n"
+		end
+	end
+	return errors
+end
+
 local function update(rt, argv)
 	assert(#argv == 0, "usage: orc update")
 	local code, output, errors, pulled = 0, "", "", {}
@@ -177,6 +197,11 @@ local function update(rt, argv)
 						for _, command in ipairs(commands) do
 							local result = rt.exec(command.argv, command.cwd and { cwd = command.cwd } or nil)
 							output, errors = output .. result.stdout, errors .. result.stderr
+							if kind == "codex" and result.code == 0 then
+								local trimmed = trim_codex_cache(rt)
+								errors = errors .. trimmed
+								result.code = trimmed == "" and 0 or 1
+							end
 							if code == 0 then
 								code = result.code
 							end

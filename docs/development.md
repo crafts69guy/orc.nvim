@@ -77,7 +77,7 @@ Releases add `claude plugin validate .`.
 | `agents/*.md` | Run `luajit scripts/gen-agents.lua` and commit `codex/agents/*.toml` (`lua/orc/generator.lua:64`). Every `.md` there is loaded as an agent, so put no other Markdown in `agents/` (`lua/orc/context.lua:229`). |
 | `rules/orchestrator.md`, `rules/delegated-workflow.md` | Session context prints their absolute paths and the orchestrator rule's SHA-256 (`lua/orc/hooks.lua:262`, `:299`). Keep both paths. |
 | `skills/<name>/` | Review prompts hardcode the `test-discipline` and `typescript-best-practices` paths (the review prompt in `lua/orc/workers/launch.lua`); rules link skills by relative path. Credit vendored skills in `THIRD_PARTY_NOTICES.md`. |
-| `hooks/hooks.json` | Eval builds rewrite every hook command (`lua/orc/eval.lua:86`); `orc doctor` checks Codex trust per hook event (`lua/orc/doctor.lua:31`), so a new event needs approval. |
+| `hooks/hooks.json` | Eval builds rewrite every hook command (`lua/orc/eval.lua:86`); `orc doctor` checks Codex trust per hook event and the trusted plugin-cache fingerprint (`lua/orc/doctor.lua:62`), so a new event needs approval. |
 | A top-level plugin directory | Plugin loaders find `agents/`, `skills/`, `hooks/` by convention; eval copies a fixed list (`lua/orc/eval.lua:68`). Do not move or rename them. |
 | The version | `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `.codex-plugin/plugin.json`, `lua/orc/cli.lua:4` and the version assertions in `test/core_spec.lua`. |
 | A `lua/orc` module added or removed | Add or remove its row in [architecture](architecture.md#modules) (`test/docs_spec.lua` fails otherwise), a spec, and LuaLS annotations on exports. |
